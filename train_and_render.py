@@ -180,6 +180,11 @@ max_anomaly_score = scores.max()
 min_anomaly_score = scores.min()
 scores = (scores - min_anomaly_score) / (max_anomaly_score - min_anomaly_score)
 gt_mask = np.concatenate([np.asarray(tf_mask(a))[None,...] for a in gt_masks], axis=0)
+# Le maschere arrivano come array di float compresi tra 0 e 1.
+# Le versioni recenti di torchvision, in ToPILImage, moltiplicano gli array float per 255 (le vecchie no).
+# In questo modo la maschera assume valori compresi tra 0 e 255 e precision_recall_curve si ferma con un errore.
+# Per evitare l'errore è necessario riportare la maschera a valori compresi tra 0 e 1.
+gt_mask = (gt_mask > 0).astype(np.uint8)
 precision, recall, thresholds = precision_recall_curve(gt_mask.flatten(), scores.flatten())
 a = 2 * precision * recall
 b = precision + recall
