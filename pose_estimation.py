@@ -1,4 +1,5 @@
 import os
+import json
 
 from gaussian_splatting.utils.loss_utils import l1_loss, ssim
 from gaussian_splatting.gaussian_renderer import render
@@ -11,11 +12,23 @@ from gaussian_splatting.scene.cameras import Camera
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
+from PIL import Image
+from torchvision.transforms.functional import to_pil_image
 from utils_pose_est import DefectDataset, pose_retrieval_loftr, camera_transf
 
 classnames = ["01Gorilla", "02Unicorn", "03Mallard", "04Turtle", "05Whale", "06Bird", "07Owl", "08Sabertooth",
               "09Swan", "10Sheep", "11Pig", "12Zalika", "13Pheonix", "14Elephant", "15Parrot", "16Cat", "17Scorpion",
               "18Obesobeso", "19Bear", "20Puppy"]
+
+def rendering_to_uint8(rendering):
+    """Converte un render (tensore float 3 x H x W) in un tensore uint8 3 x H x W.
+
+    La conversione e' la stessa che fa ToPILImage nella valutazione di train_and_render.py (moltiplica per 255
+    e converte in interi). Usandola qui, il reference calcolato in questo run e quello salvato in PNG e poi
+    ricaricato in un run successivo sono identici bit per bit: le metriche non cambiano se il run viene ripreso.
+    """
+    return torch.from_numpy(np.array(to_pil_image(rendering.detach().cpu()))).permute(2, 0, 1).contiguous()
+
 
 def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, data_dir=None):
     
@@ -59,6 +72,14 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
     gt_masks = list()
     times = list()
     
+    # --- Ripresa dopo un'interruzione ---
+    # Il risultato di ogni immagine di test viene salvato in questa cartella appena e' pronto (vedi fine del ciclo).
+    # Se la sessione si interrompe, al run successivo le immagini gia' presenti vengono ricaricate invece di essere
+    # ricalcolate. Il nome contiene k perche' con un numero di passi diverso i risultati sarebbero diversi.
+    cache_dir = os.path.join(model_dir_location, f"pose_cache_k{k}")
+    os.makedirs(cache_dir, exist_ok=True)
+    n_cached = 0   # quante immagini sono state ricaricate invece che calcolate
+
     print("STARTING POSE ESTIMATION")
     
     for i in tqdm(range(len(testset))):
@@ -70,6 +91,23 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
         all_labels.append(set_entry[1])
         
         gt_masks.append(set_entry[2].cpu().numpy())
+
+        # --- Ripresa: questa immagine e' gia' stata elaborata in un run precedente? ---
+        # Per ogni immagine ci sono due file: <tipo>_<numero>.png (il reference) e <tipo>_<numero>.json (tempo e posa).
+        # Il .json viene scritto per ultimo, quindi se esiste anche il .png e' stato salvato per intero.
+        cache_name = f"{cur_path[-2]}_{cur_path[-1].split('.')[0]}"     # es. 'Burrs_001'
+        cache_png = os.path.join(cache_dir, cache_name + ".png")
+        cache_json = os.path.join(cache_dir, cache_name + ".json")
+        if os.path.exists(cache_json):
+            with open(cache_json) as f:
+                cached = json.load(f)
+            normal_images.append(set_entry[0].cpu().detach())
+            # il PNG ricaricato come tensore uint8 3 x H x W, nello stesso formato di rendering_to_uint8
+            reference_images.append(torch.from_numpy(np.array(Image.open(cache_png).convert("RGB"))).permute(2, 0, 1).contiguous())
+            times.append(cached["time_ms"])
+            n_cached += 1
+            continue   # niente posa grossolana ne' raffinamento: si passa all'immagine successiva
+
         obs_img = torch.movedim(torch.nn.functional.interpolate(set_entry[0][None,...], (400, 400)).squeeze(), 0, 2)
         c2w_init = pose_retrieval_loftr(train_imgs * 255, obs_img.numpy() * 255, train_poses)
 
@@ -136,12 +174,24 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
                     plt.close(fig)
 
                 normal_images.append(set_entry[0].cpu().detach())
-                reference_images.append(rendering.cpu().detach())
+                # reference salvato in uint8, nello stesso formato di quelli ricaricati dal disco
+                reference_images.append(rendering_to_uint8(rendering))
 
         end.record()
         torch.cuda.synchronize()
         times.append(start.elapsed_time(end))
+
+        # --- Salvataggio immediato del risultato di questa immagine ---
+        # Prima il reference, poi il .json: il .json fa da "segnale di completamento" per la ripresa.
+        # Nel .json salvo anche la posa stimata: c2w_init (posa iniziale nella convenzione del 3DGS) e R, T
+        # (la trasformazione trovata dal raffinamento). Serve se in futuro si vuole rifare il render da questa posa.
+        Image.fromarray(reference_images[-1].permute(1, 2, 0).numpy()).save(cache_png)
+        with open(cache_json, "w") as f:
+            json.dump({"label": int(set_entry[1]), "time_ms": times[-1],
+                       "c2w_init": c2w_init.cpu().tolist(),
+                       "R": gaussians.R.detach().cpu().tolist(), "T": gaussians.T.detach().cpu().tolist()}, f)
         
+    print(f"Pose ricaricate da {cache_dir}: {n_cached}, calcolate in questo run: {len(testset) - n_cached}")
     print("all labels:", all_labels, len(all_labels))
     for i in range(5):
         print(f"norm: {normal_images[i].shape}. ref: {reference_images[i].shape}. gt: {gt_masks[i].shape}")
