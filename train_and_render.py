@@ -189,6 +189,31 @@ gt_list_isano = np.asarray(all_labels) != 0
 img_roc_auc = roc_auc_score(gt_list_isano, img_scores)
 print('image ROCAUC: %.3f' % (img_roc_auc))
 
+
+# ---- Saving the anomaly map, scores and labels (for the figures, analysis, and Part 3) ----
+from utils_pose_est import DefectDataset
+
+# same arguments used in pose_estimation.py
+test_names = DefectDataset("MAD-Sim/", config["classname"], "test", True, True).images
+assert len(test_names) == len(scores) == len(all_labels), \
+    f"{len(test_names)} names, {len(scores)} maps, {len(all_labels)} labels"
+
+out_path = os.path.join(result_dir, "anomaly_maps.npz")
+np.savez_compressed(
+    out_path,
+    names=np.asarray(test_names),                      # path of every test image
+    labels=np.asarray(all_labels, dtype=np.int8),      # 0 good, 1 Burrs, 2 Missing, 3 Stains
+    scores=scores.astype(np.float32),                  # (N, 224, 224) anomaly map in [0, 1]
+    img_scores=img_scores.astype(np.float32),          # (N,) max of each map
+    gt_masks=gt_mask.astype(np.uint8),                 # (N, 224, 224) masks 0/1
+    score_min=min_anomaly_score,                       # to return to the unnormalized values
+    score_max=max_anomaly_score,
+    image_auroc=img_roc_auc,
+    pixel_auroc=per_pixel_rocauc,
+    aupro=au_pro,
+)
+print(f"anomaly map saved in {out_path}")
+
 if config["wandb"] != 0:
     wandb.log({
         "avg_time" : np.mean(times),
