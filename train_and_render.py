@@ -1,5 +1,7 @@
 
 import os
+import glob
+import shutil
 import wandb
 
 from gaussian_splatting.train import *
@@ -57,6 +59,13 @@ print("saving model to: ", result_dir)
 os.makedirs(result_dir, exist_ok=True)
 
 if config["train"] != 0:
+    # Se lo splat viene riaddestrato, i risultati della stima della posa salvati dai run precedenti
+    # (cartelle pose_cache_k*) sono stati calcolati con lo splat vecchio.
+    # Vanno cancellati, altrimenti verrebbero ricaricati.
+    for old_cache in glob.glob(os.path.join(result_dir, "pose_cache_k*")):
+        shutil.rmtree(old_cache)
+        print("rimossa la cache della stima della posa:", old_cache)
+
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     start.record()
