@@ -10,13 +10,33 @@ il cui README originale è in [README_SPLATPOSE.md](README_SPLATPOSE.md). La lic
 
 ## Team e responsabilità
 
-| Persona | Ruolo | Cartelle principali |
-| --- | --- | --- |
-| _nome_ | P1 – Setup e ricostruzione (Parte 1) | codice SplatPose, `notebooks/` |
-| _nome_ | P2 – Pose estimation, valutazione (Parte 1) | codice SplatPose, `results/` |
-| _nome_ | P3 – Editing dello splat (Parte 2) | `splat_editing/` |
-| _nome_ | P4 – Detector single/two-stream (Parte 3) | `detector/` |
-| _da decidere_ | Estensione | `extensions/` |
+### Parte 1 – Riproduzione di SplatPose e ablation
+
+Lavoriamo tutti in parallelo sullo stesso task, **una classe di MAD-Sim a testa**. Ognuno, sulla propria classe:
+
+1. riproduce SplatPose con le impostazioni di default (210 viste di training, 30k iterazioni di Gaussian Splatting,
+   175 passi di raffinamento della posa) e confronta Image e Pixel AUROC con quelli del paper;
+2. esegue le ablation: ogni impostazione viene cambiata da sola, con almeno 3 valori, tenendo le altre al default.
+
+La tabella finale dell'ablation è la media sulle quattro classi, quindi **tutti usano gli stessi valori**.
+
+| Persona | Classe | Branch | Notebook |
+| --- | --- | --- | --- |
+| Stefano Nuzzo | `02Unicorn` | `task1/02Unicorn` | `notebooks/task1_02Unicorn.ipynb` |
+| Alessandro Demo | `03Mallard` | `task1/03Mallard` | `notebooks/task1_03Mallard.ipynb` |
+| Francesco Fontana | `07Owl` | `task1/07Owl` | `notebooks/task1_07Owl.ipynb` |
+| _nome_ | `16Cat` | `task1/16Cat` | `notebooks/task1_16Cat.ipynb` |
+
+| Ablation | Default | Valori da provare | Nome della cartella in `runs/` |
+| --- | --- | --- | --- |
+| Viste di training | 210 | _da concordare_ | `abl_v<N>_it30k_k175` |
+| Iterazioni di Gaussian Splatting | 30k | _da concordare_ | `abl_v210_it<N>k_k175` |
+| Passi di raffinamento della posa | 175 | _da concordare_ | `abl_v210_it30k_k<N>` |
+
+### Parte 2 e Parte 3
+
+_Suddivisione ancora da decidere._ Cartelle previste: `splat_editing/` (Parte 2, difetti sintetici) e `detector/`
+(Parte 3, detector single-stream e two-stream).
 
 ## Struttura del repository
 
@@ -34,7 +54,7 @@ results/              SOLO le tabelle finali per il report (il metrics.csv "vivo
 
 | GitHub (questo repo) | Google Drive (cartella `aml-project-2`) |
 | --- | --- |
-| Codice `.py`, notebook **senza output** | Dataset MAD-Sim / MAD-Real (`.zip`) |
+| Codice `.py`, notebook (con l'output delle celle) | Dataset MAD-Sim / MAD-Real (`.zip`) |
 | Tabelle finali per il report (`results/`) | Splat addestrati (`.ply`), checkpoint (`.pth`), `metrics.csv` |
 | README e documentazione | Pose stimate, reference, anomaly map, dataset sintetico |
 
@@ -53,9 +73,9 @@ Principio: **ognuno scrive solo nella propria zona e legge da quelle degli altri
 | Cartella | Contenuto | Chi scrive | Chi legge |
 | --- | --- | --- | --- |
 | `data/` | `MAD-Sim.zip` e `MAD-Sim_3dgs.zip` (preparati con `prepare_lego_ad.py`), `model.zip` (retrieval per `PAD_utils`) | Una persona, una volta sola (sezione 5 del notebook di setup) | Tutti, a ogni sessione |
-| `runs/` | Output di SplatPose (Parte 1): splat `.ply`, pose stimate, reference, anomaly map, metriche per classe | P1, P2 | P3 (splat), P4 (pose e reference) |
-| `synthetic/` | Dataset sintetico (Parte 2): immagini con difetto, reference, maschere, pose, metadati | P3 | P4 |
-| `heads/` | Checkpoint del detector (Parte 3) con la configurazione usata | P4 | Tutti |
+| `runs/` | Output di SplatPose (Parte 1): splat `.ply`, pose stimate, reference, anomaly map, metriche per classe | Ognuno nelle cartelle della propria classe | Tutti (Parti 2 e 3: splat, pose e reference) |
+| `synthetic/` | Dataset sintetico (Parte 2): immagini con difetto, reference, maschere, pose, metadati | _da decidere_ | Parte 3 |
+| `heads/` | Checkpoint del detector (Parte 3) con la configurazione usata | _da decidere_ | Tutti |
 | `results/` | `metrics.csv` (una riga per esperimento) e figure qualitative per il report | Tutti, solo aggiungendo righe | Tutti |
 | `env/` | Estensioni CUDA già compilate (cache) | Il notebook di setup, in automatico | Il notebook di setup |
 
@@ -70,14 +90,14 @@ Il nome dice con quali impostazioni è stato prodotto il contenuto:
 
 ```
 runs/repro_v210_it30k_k175/02Unicorn/        riproduzione con impostazioni di default
-runs/abl_views100_it30k_k175/02Unicorn/      ablation: 100 viste di training
+runs/abl_v100_it30k_k175/02Unicorn/          ablation: 100 viste di training
 synthetic/v1_stain-missing-burr/02Unicorn/   prima versione del dataset sintetico
 heads/two-stream_syn-v1_effnet/              head two-stream addestrato su synthetic v1
 ```
 
 - In ogni cartella di esperimento c'è un `info.json` con autore, data, impostazioni e **hash del commit git** usato.
-- Concordiamo una cartella di riferimento per la Parte 1 (es. `runs/repro_v210_it30k_k175/`): P3 e P4 lavorano su
-  quella e da quel momento nessuno la modifica.
+- La cartella di riferimento della Parte 1 è `runs/repro_v210_it30k_k175/`: le Parti 2 e 3 lavorano su quella, quindi
+  una volta completata una classe nessuno la modifica più.
 - Le estensioni usano lo stesso schema con prefisso `ext_` (es. `runs/ext_dinov2_.../`).
 
 ### Regole pratiche con Colab
@@ -104,16 +124,50 @@ cd aml-project-2
 
 ## Come lavoriamo con git
 
-1. **Mai lavorare direttamente su `main`.** Ogni attività ha il suo branch, con il prefisso del ruolo:
-   `p1/gs-training`, `p2/eval-metrics`, `p3/stain-editing`, `p4/two-stream-head`.
-2. Prima di iniziare: `git switch main && git pull`, poi `git switch -c p3/nome-attivita`.
-3. Commit piccoli e frequenti, messaggi chiari: `Add stain editing on SH DC colors`.
-4. Push del branch (`git push -u origin p3/nome-attivita`) e apertura di una **Pull Request** verso `main`.
-5. Almeno **un altro membro** rilegge la PR prima del merge. Chi ha aperto la PR fa il merge.
-6. Dopo il merge: cancellare il branch e ripartire dal punto 2.
+**Mai lavorare direttamente su `main`.** Ogni parte del progetto ha un proprio branch di integrazione; il lavoro di
+ognuno sta in un branch che parte da lì.
 
-**Notebook:** prima del commit fate *Modifica → Cancella tutti gli output* (in Colab) o *Clear All Outputs*.
-Gli output rendono i diff illeggibili, gonfiano il repo e causano conflitti.
+### Branch della Parte 1
+
+```
+main
+└── task1/base                 integrazione della Parte 1: codice comune + notebook di tutte le classi
+    ├── task1/shared-fixes     correzioni e nuove opzioni al codice di SplatPose, che servono a tutti
+    ├── task1/02Unicorn        notebook e run della classe 02Unicorn
+    ├── task1/03Mallard        notebook e run della classe 03Mallard
+    ├── task1/07Owl            notebook e run della classe 07Owl
+    └── task1/16Cat            notebook e run della classe 16Cat
+```
+
+| Branch | Cosa contiene | Chi ci scrive |
+| --- | --- | --- |
+| `task1/base` | La versione condivisa della Parte 1. Si modifica solo con Pull Request | Nessuno direttamente |
+| `task1/shared-fixes` | Modifiche ai file di SplatPose (`train_and_render.py`, `pose_estimation.py`, ...): correzioni di bug e opzioni per le ablation | Chiunque, con PR verso `task1/base` |
+| `task1/<CLASSE>` | Solo il notebook della propria classe (`notebooks/task1_<CLASSE>.ipynb`) | Il responsabile della classe |
+
+Regole:
+
+1. **Il codice di SplatPose si cambia solo su `task1/shared-fixes`**, mai sul branch della propria classe: la
+   modifica deve arrivare a tutti, e le quattro classi devono girare con lo stesso codice, altrimenti i risultati
+   non sono confrontabili.
+2. **Per ricevere le modifiche condivise** (una PR di `task1/shared-fixes` appena accettata), dal branch della
+   propria classe:
+   ```bash
+   git switch task1/<CLASSE>
+   git pull
+   git merge origin/task1/base
+   git push
+   ```
+   Prima di lanciare un run, controllate di avere l'ultima versione di `task1/base`.
+3. **Ogni notebook è un file separato** (`task1_<CLASSE>.ipynb`): così i branch delle classi non toccano mai gli
+   stessi file e i merge non hanno conflitti.
+4. **Quando una classe è completa** (riproduzione e ablation), si apre una PR da `task1/<CLASSE>` verso `task1/base`.
+5. **A fine Parte 1** si apre una PR da `task1/base` verso `main`.
+
+**Notebook:** è meglio committarli **con l'output delle celle**, così risultati, tabelle e figure si vedono
+direttamente su GitHub senza rieseguire nulla. Attenzione però: gli output cambiano a ogni esecuzione, quindi se due
+persone modificano lo stesso notebook su branch diversi il merge darà quasi sicuramente conflitti, difficili da
+risolvere a mano. Per questo ognuno modifica solo il notebook della propria classe.
 
 **Da Colab:** il modo più semplice è modificare il codice in locale e usare Colab solo per eseguire
 (`git clone` / `git pull` del branch). Per salvare un notebook direttamente da Colab:
