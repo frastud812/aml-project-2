@@ -25,7 +25,7 @@ La tabella finale dell'ablation è la media sulle quattro classi, quindi **tutti
 | Stefano Nuzzo | `02Unicorn` | `task1/02Unicorn` | `notebooks/task1_02Unicorn.ipynb` |
 | Alessandro Demo | `03Mallard` | `task1/03Mallard` | `notebooks/task1_03Mallard.ipynb` |
 | Francesco Fontana | `07Owl` | `task1/07Owl` | `notebooks/task1_07Owl.ipynb` |
-| _nome_ | `16Cat` | `task1/16Cat` | `notebooks/task1_16Cat.ipynb` |
+| Marilena Delvecchio | `16Cat` | `task1/16Cat` | `notebooks/task1_16Cat.ipynb` |
 
 | Ablation | Default | Valori da provare | Nome della cartella in `runs/` |
 | --- | --- | --- | --- |
