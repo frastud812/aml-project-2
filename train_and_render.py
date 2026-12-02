@@ -34,6 +34,7 @@ pre_parser.add_argument("-v", type=int, help="verbosity", default=0)
 pre_parser.add_argument("-data_path", type=str, help="path pointing towards the usable data set", default="MAD-Sim_3dgs/")                        
 pre_parser.add_argument("-train_views", type=int, help="number of training views to use (default: all)", default=None)
 pre_parser.add_argument("-k_snapshots", type=int, nargs="*", help="intermediate pose estimation steps to save, e.g. 50 100", default=[])
+pre_parser.add_argument("-coarse_from", type=str, help="pose cache of a run with the same training views: reuse its coarse poses instead of running LoFTR", default=None)
 
 lego_args = pre_parser.parse_args()
 
@@ -46,6 +47,7 @@ config = {
     "3dgs_iters" : lego_args.gauss_iters,
     "train_views" : lego_args.train_views,
     "k_snapshots" : lego_args.k_snapshots,
+    "coarse_from" : lego_args.coarse_from,
     "prefix" : lego_args.p,
     "wandb" : lego_args.wandb,
     "train" : lego_args.train,
@@ -128,7 +130,8 @@ test_images, reference_images, all_labels, gt_masks, times = main_pose_estimatio
                                                                                   k=config["k"], verbose=config["verbose"],
                                                                                   data_dir=None, gauss_iters=config["3dgs_iters"], 
                                                                                   train_views=config["train_views"],
-                                                                                  snapshots=config["k_snapshots"])
+                                                                                  snapshots=config["k_snapshots"],
+                                                                                  coarse_from=config["coarse_from"])
 
 if config["wandb"] != 0:
     my_data = [[i, times[i]] for i in range(len(times))]

@@ -31,7 +31,7 @@ def rendering_to_uint8(rendering):
     return torch.from_numpy(np.array(to_pil_image(rendering.detach().cpu()))).permute(2, 0, 1).contiguous()
 
 
-def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, data_dir=None, gauss_iters=30000, train_views=None, snapshots=()):
+def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, data_dir=None, gauss_iters=30000, train_views=None, snapshots=(), coarse_from=None):
     
     model_dir = model_dir_location
     # splat da usare: quello salvato dal training dopo gauss_iters iterazioni
@@ -47,6 +47,13 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
     idx = choose_train_views(len(train_imgs), train_views)
     train_imgs, train_poses = train_imgs[idx], train_poses[idx]
     print(f"LoFTR usa {len(idx)} viste di training su {len(trainset)}")
+
+    # Riuso della posa grossolana: e' corretto solo se LoFTR avrebbe cercato tra TUTTE le viste,
+    # come nella riproduzione; con meno viste potrebbe scegliere una vista diversa.
+    if coarse_from is not None:
+        assert len(idx) == len(trainset), "coarse_from non si puo' usare insieme a train_views (meno viste di training)"
+        assert os.path.isdir(coarse_from), f"Cartella delle pose grossolane non trovata: {coarse_from}"
+        print(f"Pose grossolane riprese da {coarse_from}: LoFTR non viene eseguito")
     
     testset = DefectDataset(data_dir, cur_class, "test", True, True)
     camera_angle_x = trainset.camera_angle
@@ -121,18 +128,28 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
             n_cached += 1
             continue   # niente posa grossolana ne' raffinamento: si passa all'immagine successiva
 
-        obs_img = torch.movedim(torch.nn.functional.interpolate(set_entry[0][None,...], (400, 400)).squeeze(), 0, 2)
-        c2w_init = pose_retrieval_loftr(train_imgs * 255, obs_img.numpy() * 255, train_poses)
+        # --- Posa grossolana ---
+        if coarse_from is None:
+            # LoFTR: la posa della vista di training piu' simile alla foto di test
+            obs_img = torch.movedim(torch.nn.functional.interpolate(set_entry[0][None,...], (400, 400)).squeeze(), 0, 2)
+            c2w_init = pose_retrieval_loftr(train_imgs * 255, obs_img.numpy() * 255, train_poses)
 
-        start.record()
-        
-        c2w_init[:3, 1:3] *= -1
-        w2c = np.linalg.inv(c2w_init)
-        R = np.transpose(w2c[:3,:3])  # R is stored transposed due to 'glm' in CUDA code
-        T = w2c[:3, 3]
+            start.record()
 
-        c2w_init[:3,:3] = R
-        c2w_init[:3,3] = T
+            c2w_init[:3, 1:3] *= -1
+            w2c = np.linalg.inv(c2w_init)
+            R = np.transpose(w2c[:3,:3])  # R is stored transposed due to 'glm' in CUDA code
+            T = w2c[:3, 3]
+
+            c2w_init[:3,:3] = R
+            c2w_init[:3,3] = T
+        else:
+            # Riuso: la posa che LoFTR aveva trovato per questa immagine nel run indicato (gia' convertita)
+            start.record()
+            coarse_json = os.path.join(coarse_from, cache_name + ".json")
+            assert os.path.exists(coarse_json), f"Posa grossolana non trovata: {coarse_json}"
+            with open(coarse_json) as f:
+                c2w_init = np.array(json.load(f)["c2w_init"])
 
         c2w_init = torch.from_numpy(c2w_init).type(torch.float).to("cuda")
 
