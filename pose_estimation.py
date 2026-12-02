@@ -30,9 +30,12 @@ def rendering_to_uint8(rendering):
     return torch.from_numpy(np.array(to_pil_image(rendering.detach().cpu()))).permute(2, 0, 1).contiguous()
 
 
-def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, data_dir=None):
+def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, data_dir=None, gauss_iters=30000):
     
     model_dir = model_dir_location
+    # splat da usare: quello salvato dal training dopo gauss_iters iterazioni
+    splat_path = os.path.join(model_dir, "point_cloud", f"iteration_{gauss_iters}", "point_cloud.ply")
+    assert os.path.exists(splat_path), f"Splat non trovato: {splat_path}"
     data_dir = "MAD-Sim/" if data_dir is None else data_dir
     trainset = DefectDataset(data_dir, cur_class, "train", True, True)
 
@@ -128,10 +131,7 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
         optimizer = torch.optim.Adam(cam_transf.parameters(), lr=0.001, betas=(0.9, 0.999))
         
         gaussians = DiffGaussianModel(dataset.sh_degree, c2w_init, cam_transf)
-        gaussians.load_ply(os.path.join(model_dir,
-                                        "point_cloud",
-                                        "iteration_" + str(30000),
-                                        "point_cloud.ply"))
+        gaussians.load_ply(splat_path)
         init_image = None
 
         for iters in range(k):

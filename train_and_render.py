@@ -120,7 +120,7 @@ from aupro import calculate_au_pro_au_roc
 test_images, reference_images, all_labels, gt_masks, times = main_pose_estimation(cur_class=config["classname"],
                                                                                   model_dir_location=result_dir,
                                                                                   k=config["k"], verbose=config["verbose"],
-                                                                                  data_dir=None)
+                                                                                  data_dir=None, gauss_iters=config["3dgs_iters"])
 
 if config["wandb"] != 0:
     my_data = [[i, times[i]] for i in range(len(times))]
