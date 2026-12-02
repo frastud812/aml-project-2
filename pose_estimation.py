@@ -15,6 +15,7 @@ import matplotlib.pyplot as plt
 from PIL import Image
 from torchvision.transforms.functional import to_pil_image
 from utils_pose_est import DefectDataset, pose_retrieval_loftr, camera_transf
+from view_subsets import choose_train_views
 
 classnames = ["01Gorilla", "02Unicorn", "03Mallard", "04Turtle", "05Whale", "06Bird", "07Owl", "08Sabertooth",
               "09Swan", "10Sheep", "11Pig", "12Zalika", "13Pheonix", "14Elephant", "15Parrot", "16Cat", "17Scorpion",
@@ -30,7 +31,7 @@ def rendering_to_uint8(rendering):
     return torch.from_numpy(np.array(to_pil_image(rendering.detach().cpu()))).permute(2, 0, 1).contiguous()
 
 
-def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, data_dir=None, gauss_iters=30000):
+def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, data_dir=None, gauss_iters=30000, train_views=None, snapshots=()):
     
     model_dir = model_dir_location
     # splat da usare: quello salvato dal training dopo gauss_iters iterazioni
@@ -42,6 +43,10 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
     train_imgs = torch.cat([a[0][None,...] for a in trainset], dim=0)
     train_poses = np.concatenate([np.array(a["transform_matrix"])[None,...] for a in trainset.camera_transforms["frames"]])
     train_imgs = torch.movedim(torch.nn.functional.interpolate(train_imgs, (400,400)), 1, 3).numpy()
+    # Ablation sulle viste: LoFTR cerca la posa grossolana solo tra le viste usate per addestrare lo splat
+    idx = choose_train_views(len(train_imgs), train_views)
+    train_imgs, train_poses = train_imgs[idx], train_poses[idx]
+    print(f"LoFTR usa {len(idx)} viste di training su {len(trainset)}")
     
     testset = DefectDataset(data_dir, cur_class, "test", True, True)
     camera_angle_x = trainset.camera_angle
@@ -81,6 +86,11 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
     # ricalcolate. Il nome contiene k perche' con un numero di passi diverso i risultati sarebbero diversi.
     cache_dir = os.path.join(model_dir_location, f"pose_cache_k{k}")
     os.makedirs(cache_dir, exist_ok=True)
+    # Passi intermedi da salvare (es. 50 e 100 in un run con k=300). Ognuno ha la sua cartella, nello stesso formato
+    # della cache di un run con quel k: un run successivo con -k 50 -train 0 li ricarica come se li avesse calcolati.
+    snapshots = sorted(s for s in snapshots if 0 < s < k)
+    for s in snapshots:
+        os.makedirs(os.path.join(model_dir_location, f"pose_cache_k{s}"), exist_ok=True)
     n_cached = 0   # quante immagini sono state ricaricate invece che calcolate
 
     print("STARTING POSE ESTIMATION")
@@ -153,6 +163,19 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
             new_lrate = 0.01 * (0.8 ** ((iters + 1) / 100))
             for param_group in optimizer.param_groups:
                 param_group['lr'] = new_lrate
+
+            # Passo intermedio: stesso reference che produrrebbe un run con k = iters + 1 (l'ultimo render calcolato)
+            if iters + 1 in snapshots:
+                snap_end = torch.cuda.Event(enable_timing=True)
+                snap_end.record()
+                torch.cuda.synchronize()
+                snap_dir = os.path.join(model_dir_location, f"pose_cache_k{iters + 1}")
+                Image.fromarray(rendering_to_uint8(rendering).permute(1, 2, 0).numpy()).save(
+                    os.path.join(snap_dir, cache_name + ".png"))
+                with open(os.path.join(snap_dir, cache_name + ".json"), "w") as f:
+                    json.dump({"label": int(set_entry[1]), "time_ms": start.elapsed_time(snap_end),
+                               "c2w_init": c2w_init.cpu().tolist(),
+                               "R": gaussians.R.detach().cpu().tolist(), "T": gaussians.T.detach().cpu().tolist()}, f)
 
             if iters == k - 1:
                 if verbose:
