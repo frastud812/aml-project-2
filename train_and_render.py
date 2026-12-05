@@ -3,7 +3,7 @@ import os
 import glob
 import shutil
 import wandb
-
+from view_subsets import make_3dgs_subset
 from gaussian_splatting.train import *
 
 import torch
@@ -32,6 +32,9 @@ pre_parser.add_argument("-wandb", type=int, help="whether we track with wandb", 
 pre_parser.add_argument("-train", type=int, help="whether we train or look for a saved model", default=1)                   
 pre_parser.add_argument("-v", type=int, help="verbosity", default=0)                        
 pre_parser.add_argument("-data_path", type=str, help="path pointing towards the usable data set", default="MAD-Sim_3dgs/")                        
+pre_parser.add_argument("-train_views", type=int, help="number of training views to use (default: all)", default=None)
+pre_parser.add_argument("-k_snapshots", type=int, nargs="*", help="intermediate pose estimation steps to save, e.g. 50 100", default=[])
+pre_parser.add_argument("-coarse_from", type=str, help="pose cache of a run with the same training views: reuse its coarse poses instead of running LoFTR", default=None)
 
 lego_args = pre_parser.parse_args()
 
@@ -42,6 +45,9 @@ config = {
     "classname" : lego_args.c,
     "seed" : lego_args.seed,
     "3dgs_iters" : lego_args.gauss_iters,
+    "train_views" : lego_args.train_views,
+    "k_snapshots" : lego_args.k_snapshots,
+    "coarse_from" : lego_args.coarse_from,
     "prefix" : lego_args.p,
     "wandb" : lego_args.wandb,
     "train" : lego_args.train,
@@ -69,7 +75,9 @@ if config["train"] != 0:
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     start.record()
-    
+
+    # Ablation sulle viste: il 3DGS si addestra su una copia della cartella con meno viste
+    data_path = make_3dgs_subset(data_path, config["train_views"])
     # Set up command line argument parser
     training_args = ["-w", "--eval", "-s", data_path, "-m", result_dir, "--iterations", str(config["3dgs_iters"]), "--sh_degree", "0"]
     print("training args: ", training_args)
@@ -120,7 +128,10 @@ from aupro import calculate_au_pro_au_roc
 test_images, reference_images, all_labels, gt_masks, times = main_pose_estimation(cur_class=config["classname"],
                                                                                   model_dir_location=result_dir,
                                                                                   k=config["k"], verbose=config["verbose"],
-                                                                                  data_dir=None)
+                                                                                  data_dir=None, gauss_iters=config["3dgs_iters"], 
+                                                                                  train_views=config["train_views"],
+                                                                                  snapshots=config["k_snapshots"],
+                                                                                  coarse_from=config["coarse_from"])
 
 if config["wandb"] != 0:
     my_data = [[i, times[i]] for i in range(len(times))]
