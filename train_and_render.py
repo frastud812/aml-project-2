@@ -1,7 +1,9 @@
 
 import os
+import glob
+import shutil
 import wandb
-
+from view_subsets import make_3dgs_subset
 from gaussian_splatting.train import *
 
 import torch
@@ -30,6 +32,9 @@ pre_parser.add_argument("-wandb", type=int, help="whether we track with wandb", 
 pre_parser.add_argument("-train", type=int, help="whether we train or look for a saved model", default=1)                   
 pre_parser.add_argument("-v", type=int, help="verbosity", default=0)                        
 pre_parser.add_argument("-data_path", type=str, help="path pointing towards the usable data set", default="MAD-Sim_3dgs/")                        
+pre_parser.add_argument("-train_views", type=int, help="number of training views to use (default: all)", default=None)
+pre_parser.add_argument("-k_snapshots", type=int, nargs="*", help="intermediate pose estimation steps to save, e.g. 50 100", default=[])
+pre_parser.add_argument("-coarse_from", type=str, help="pose cache of a run with the same training views: reuse its coarse poses instead of running LoFTR", default=None)
 
 lego_args = pre_parser.parse_args()
 
@@ -40,6 +45,9 @@ config = {
     "classname" : lego_args.c,
     "seed" : lego_args.seed,
     "3dgs_iters" : lego_args.gauss_iters,
+    "train_views" : lego_args.train_views,
+    "k_snapshots" : lego_args.k_snapshots,
+    "coarse_from" : lego_args.coarse_from,
     "prefix" : lego_args.p,
     "wandb" : lego_args.wandb,
     "train" : lego_args.train,
@@ -57,10 +65,19 @@ print("saving model to: ", result_dir)
 os.makedirs(result_dir, exist_ok=True)
 
 if config["train"] != 0:
+    # Se lo splat viene riaddestrato, i risultati della stima della posa salvati dai run precedenti
+    # (cartelle pose_cache_k*) sono stati calcolati con lo splat vecchio.
+    # Vanno cancellati, altrimenti verrebbero ricaricati.
+    for old_cache in glob.glob(os.path.join(result_dir, "pose_cache_k*")):
+        shutil.rmtree(old_cache)
+        print("rimossa la cache della stima della posa:", old_cache)
+
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     start.record()
-    
+
+    # Ablation sulle viste: il 3DGS si addestra su una copia della cartella con meno viste
+    data_path = make_3dgs_subset(data_path, config["train_views"])
     # Set up command line argument parser
     training_args = ["-w", "--eval", "-s", data_path, "-m", result_dir, "--iterations", str(config["3dgs_iters"]), "--sh_degree", "0"]
     print("training args: ", training_args)
@@ -111,7 +128,10 @@ from aupro import calculate_au_pro_au_roc
 test_images, reference_images, all_labels, gt_masks, times = main_pose_estimation(cur_class=config["classname"],
                                                                                   model_dir_location=result_dir,
                                                                                   k=config["k"], verbose=config["verbose"],
-                                                                                  data_dir=None)
+                                                                                  data_dir=None, gauss_iters=config["3dgs_iters"], 
+                                                                                  train_views=config["train_views"],
+                                                                                  snapshots=config["k_snapshots"],
+                                                                                  coarse_from=config["coarse_from"])
 
 if config["wandb"] != 0:
     my_data = [[i, times[i]] for i in range(len(times))]
@@ -171,6 +191,11 @@ max_anomaly_score = scores.max()
 min_anomaly_score = scores.min()
 scores = (scores - min_anomaly_score) / (max_anomaly_score - min_anomaly_score)
 gt_mask = np.concatenate([np.asarray(tf_mask(a))[None,...] for a in gt_masks], axis=0)
+# Le maschere arrivano come array di float compresi tra 0 e 1.
+# Le versioni recenti di torchvision, in ToPILImage, moltiplicano gli array float per 255 (le vecchie no).
+# In questo modo la maschera assume valori compresi tra 0 e 255 e precision_recall_curve si ferma con un errore.
+# Per evitare l'errore è necessario riportare la maschera a valori compresi tra 0 e 1.
+gt_mask = (gt_mask > 0).astype(np.uint8)
 precision, recall, thresholds = precision_recall_curve(gt_mask.flatten(), scores.flatten())
 a = 2 * precision * recall
 b = precision + recall
@@ -188,6 +213,31 @@ img_scores = scores.reshape(scores.shape[0], -1).max(axis=1)
 gt_list_isano = np.asarray(all_labels) != 0
 img_roc_auc = roc_auc_score(gt_list_isano, img_scores)
 print('image ROCAUC: %.3f' % (img_roc_auc))
+
+
+# ---- Saving the anomaly map, scores and labels (for the figures, analysis, and Part 3) ----
+from utils_pose_est import DefectDataset
+
+# same arguments used in pose_estimation.py
+test_names = DefectDataset("MAD-Sim/", config["classname"], "test", True, True).images
+assert len(test_names) == len(scores) == len(all_labels), \
+    f"{len(test_names)} names, {len(scores)} maps, {len(all_labels)} labels"
+
+out_path = os.path.join(result_dir, "anomaly_maps.npz")
+np.savez_compressed(
+    out_path,
+    names=np.asarray(test_names),                      # path of every test image
+    labels=np.asarray(all_labels, dtype=np.int8),      # 0 good, 1 Burrs, 2 Missing, 3 Stains
+    scores=scores.astype(np.float32),                  # (N, 224, 224) anomaly map in [0, 1]
+    img_scores=img_scores.astype(np.float32),          # (N,) max of each map
+    gt_masks=gt_mask.astype(np.uint8),                 # (N, 224, 224) masks 0/1
+    score_min=min_anomaly_score,                       # to return to the unnormalized values
+    score_max=max_anomaly_score,
+    image_auroc=img_roc_auc,
+    pixel_auroc=per_pixel_rocauc,
+    aupro=au_pro,
+)
+print(f"anomaly map saved in {out_path}")
 
 if config["wandb"] != 0:
     wandb.log({

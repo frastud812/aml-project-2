@@ -1,4 +1,5 @@
 import os
+import json
 
 from gaussian_splatting.utils.loss_utils import l1_loss, ssim
 from gaussian_splatting.gaussian_renderer import render
@@ -11,21 +12,48 @@ from gaussian_splatting.scene.cameras import Camera
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
+from PIL import Image
+from torchvision.transforms.functional import to_pil_image
 from utils_pose_est import DefectDataset, pose_retrieval_loftr, camera_transf
+from view_subsets import choose_train_views
 
 classnames = ["01Gorilla", "02Unicorn", "03Mallard", "04Turtle", "05Whale", "06Bird", "07Owl", "08Sabertooth",
               "09Swan", "10Sheep", "11Pig", "12Zalika", "13Pheonix", "14Elephant", "15Parrot", "16Cat", "17Scorpion",
               "18Obesobeso", "19Bear", "20Puppy"]
 
-def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, data_dir=None):
+def rendering_to_uint8(rendering):
+    """Converte un render (tensore float 3 x H x W) in un tensore uint8 3 x H x W.
+
+    La conversione e' la stessa che fa ToPILImage nella valutazione di train_and_render.py (moltiplica per 255
+    e converte in interi). Usandola qui, il reference calcolato in questo run e quello salvato in PNG e poi
+    ricaricato in un run successivo sono identici bit per bit: le metriche non cambiano se il run viene ripreso.
+    """
+    return torch.from_numpy(np.array(to_pil_image(rendering.detach().cpu()))).permute(2, 0, 1).contiguous()
+
+
+def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, data_dir=None, gauss_iters=30000, train_views=None, snapshots=(), coarse_from=None):
     
     model_dir = model_dir_location
+    # splat da usare: quello salvato dal training dopo gauss_iters iterazioni
+    splat_path = os.path.join(model_dir, "point_cloud", f"iteration_{gauss_iters}", "point_cloud.ply")
+    assert os.path.exists(splat_path), f"Splat non trovato: {splat_path}"
     data_dir = "MAD-Sim/" if data_dir is None else data_dir
     trainset = DefectDataset(data_dir, cur_class, "train", True, True)
 
     train_imgs = torch.cat([a[0][None,...] for a in trainset], dim=0)
     train_poses = np.concatenate([np.array(a["transform_matrix"])[None,...] for a in trainset.camera_transforms["frames"]])
     train_imgs = torch.movedim(torch.nn.functional.interpolate(train_imgs, (400,400)), 1, 3).numpy()
+    # Ablation sulle viste: LoFTR cerca la posa grossolana solo tra le viste usate per addestrare lo splat
+    idx = choose_train_views(len(train_imgs), train_views)
+    train_imgs, train_poses = train_imgs[idx], train_poses[idx]
+    print(f"LoFTR usa {len(idx)} viste di training su {len(trainset)}")
+
+    # Riuso della posa grossolana: e' corretto solo se LoFTR avrebbe cercato tra TUTTE le viste,
+    # come nella riproduzione; con meno viste potrebbe scegliere una vista diversa.
+    if coarse_from is not None:
+        assert len(idx) == len(trainset), "coarse_from non si puo' usare insieme a train_views (meno viste di training)"
+        assert os.path.isdir(coarse_from), f"Cartella delle pose grossolane non trovata: {coarse_from}"
+        print(f"Pose grossolane riprese da {coarse_from}: LoFTR non viene eseguito")
     
     testset = DefectDataset(data_dir, cur_class, "test", True, True)
     camera_angle_x = trainset.camera_angle
@@ -59,6 +87,19 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
     gt_masks = list()
     times = list()
     
+    # --- Ripresa dopo un'interruzione ---
+    # Il risultato di ogni immagine di test viene salvato in questa cartella appena e' pronto (vedi fine del ciclo).
+    # Se la sessione si interrompe, al run successivo le immagini gia' presenti vengono ricaricate invece di essere
+    # ricalcolate. Il nome contiene k perche' con un numero di passi diverso i risultati sarebbero diversi.
+    cache_dir = os.path.join(model_dir_location, f"pose_cache_k{k}")
+    os.makedirs(cache_dir, exist_ok=True)
+    # Passi intermedi da salvare (es. 50 e 100 in un run con k=300). Ognuno ha la sua cartella, nello stesso formato
+    # della cache di un run con quel k: un run successivo con -k 50 -train 0 li ricarica come se li avesse calcolati.
+    snapshots = sorted(s for s in snapshots if 0 < s < k)
+    for s in snapshots:
+        os.makedirs(os.path.join(model_dir_location, f"pose_cache_k{s}"), exist_ok=True)
+    n_cached = 0   # quante immagini sono state ricaricate invece che calcolate
+
     print("STARTING POSE ESTIMATION")
     
     for i in tqdm(range(len(testset))):
@@ -70,18 +111,45 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
         all_labels.append(set_entry[1])
         
         gt_masks.append(set_entry[2].cpu().numpy())
-        obs_img = torch.movedim(torch.nn.functional.interpolate(set_entry[0][None,...], (400, 400)).squeeze(), 0, 2)
-        c2w_init = pose_retrieval_loftr(train_imgs * 255, obs_img.numpy() * 255, train_poses)
 
-        start.record()
-        
-        c2w_init[:3, 1:3] *= -1
-        w2c = np.linalg.inv(c2w_init)
-        R = np.transpose(w2c[:3,:3])  # R is stored transposed due to 'glm' in CUDA code
-        T = w2c[:3, 3]
+        # --- Ripresa: questa immagine e' gia' stata elaborata in un run precedente? ---
+        # Per ogni immagine ci sono due file: <tipo>_<numero>.png (il reference) e <tipo>_<numero>.json (tempo e posa).
+        # Il .json viene scritto per ultimo, quindi se esiste anche il .png e' stato salvato per intero.
+        cache_name = f"{cur_path[-2]}_{cur_path[-1].split('.')[0]}"     # es. 'Burrs_001'
+        cache_png = os.path.join(cache_dir, cache_name + ".png")
+        cache_json = os.path.join(cache_dir, cache_name + ".json")
+        if os.path.exists(cache_json):
+            with open(cache_json) as f:
+                cached = json.load(f)
+            normal_images.append(set_entry[0].cpu().detach())
+            # il PNG ricaricato come tensore uint8 3 x H x W, nello stesso formato di rendering_to_uint8
+            reference_images.append(torch.from_numpy(np.array(Image.open(cache_png).convert("RGB"))).permute(2, 0, 1).contiguous())
+            times.append(cached["time_ms"])
+            n_cached += 1
+            continue   # niente posa grossolana ne' raffinamento: si passa all'immagine successiva
 
-        c2w_init[:3,:3] = R
-        c2w_init[:3,3] = T
+        # --- Posa grossolana ---
+        if coarse_from is None:
+            # LoFTR: la posa della vista di training piu' simile alla foto di test
+            obs_img = torch.movedim(torch.nn.functional.interpolate(set_entry[0][None,...], (400, 400)).squeeze(), 0, 2)
+            c2w_init = pose_retrieval_loftr(train_imgs * 255, obs_img.numpy() * 255, train_poses)
+
+            start.record()
+
+            c2w_init[:3, 1:3] *= -1
+            w2c = np.linalg.inv(c2w_init)
+            R = np.transpose(w2c[:3,:3])  # R is stored transposed due to 'glm' in CUDA code
+            T = w2c[:3, 3]
+
+            c2w_init[:3,:3] = R
+            c2w_init[:3,3] = T
+        else:
+            # Riuso: la posa che LoFTR aveva trovato per questa immagine nel run indicato (gia' convertita)
+            start.record()
+            coarse_json = os.path.join(coarse_from, cache_name + ".json")
+            assert os.path.exists(coarse_json), f"Posa grossolana non trovata: {coarse_json}"
+            with open(coarse_json) as f:
+                c2w_init = np.array(json.load(f)["c2w_init"])
 
         c2w_init = torch.from_numpy(c2w_init).type(torch.float).to("cuda")
 
@@ -90,10 +158,7 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
         optimizer = torch.optim.Adam(cam_transf.parameters(), lr=0.001, betas=(0.9, 0.999))
         
         gaussians = DiffGaussianModel(dataset.sh_degree, c2w_init, cam_transf)
-        gaussians.load_ply(os.path.join(model_dir,
-                                        "point_cloud",
-                                        "iteration_" + str(30000),
-                                        "point_cloud.ply"))
+        gaussians.load_ply(splat_path)
         init_image = None
 
         for iters in range(k):
@@ -116,6 +181,19 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
             for param_group in optimizer.param_groups:
                 param_group['lr'] = new_lrate
 
+            # Passo intermedio: stesso reference che produrrebbe un run con k = iters + 1 (l'ultimo render calcolato)
+            if iters + 1 in snapshots:
+                snap_end = torch.cuda.Event(enable_timing=True)
+                snap_end.record()
+                torch.cuda.synchronize()
+                snap_dir = os.path.join(model_dir_location, f"pose_cache_k{iters + 1}")
+                Image.fromarray(rendering_to_uint8(rendering).permute(1, 2, 0).numpy()).save(
+                    os.path.join(snap_dir, cache_name + ".png"))
+                with open(os.path.join(snap_dir, cache_name + ".json"), "w") as f:
+                    json.dump({"label": int(set_entry[1]), "time_ms": start.elapsed_time(snap_end),
+                               "c2w_init": c2w_init.cpu().tolist(),
+                               "R": gaussians.R.detach().cpu().tolist(), "T": gaussians.T.detach().cpu().tolist()}, f)
+
             if iters == k - 1:
                 if verbose:
                     
@@ -136,12 +214,24 @@ def main_pose_estimation(cur_class, model_dir_location, k=150, verbose=False, da
                     plt.close(fig)
 
                 normal_images.append(set_entry[0].cpu().detach())
-                reference_images.append(rendering.cpu().detach())
+                # reference salvato in uint8, nello stesso formato di quelli ricaricati dal disco
+                reference_images.append(rendering_to_uint8(rendering))
 
         end.record()
         torch.cuda.synchronize()
         times.append(start.elapsed_time(end))
+
+        # --- Salvataggio immediato del risultato di questa immagine ---
+        # Prima il reference, poi il .json: il .json fa da "segnale di completamento" per la ripresa.
+        # Nel .json salvo anche la posa stimata: c2w_init (posa iniziale nella convenzione del 3DGS) e R, T
+        # (la trasformazione trovata dal raffinamento). Serve se in futuro si vuole rifare il render da questa posa.
+        Image.fromarray(reference_images[-1].permute(1, 2, 0).numpy()).save(cache_png)
+        with open(cache_json, "w") as f:
+            json.dump({"label": int(set_entry[1]), "time_ms": times[-1],
+                       "c2w_init": c2w_init.cpu().tolist(),
+                       "R": gaussians.R.detach().cpu().tolist(), "T": gaussians.T.detach().cpu().tolist()}, f)
         
+    print(f"Pose ricaricate da {cache_dir}: {n_cached}, calcolate in questo run: {len(testset) - n_cached}")
     print("all labels:", all_labels, len(all_labels))
     for i in range(5):
         print(f"norm: {normal_images[i].shape}. ref: {reference_images[i].shape}. gt: {gt_masks[i].shape}")

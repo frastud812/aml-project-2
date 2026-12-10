@@ -405,15 +405,27 @@ def update_config(config):
     return config
 
 
+# Modello LoFTR condiviso da tutte le chiamate di pose_retrieval_loftr.
+# Prima veniva costruito e ricaricato da disco a ogni immagine di test; ora viene caricato una sola volta
+# (alla prima chiamata) e poi riusato. Il risultato non cambia: e' sempre lo stesso modello con gli stessi pesi.
+_loftr_matcher = None
+
+def get_loftr_matcher():
+    global _loftr_matcher
+    if _loftr_matcher is None:
+        # The default config uses dual-softmax.
+        # The outdoor and indoor models share the same config.
+        # You can change the default values like thr and coarse_match_type.
+        _default_cfg = deepcopy(default_cfg)
+        _default_cfg['coarse']['temp_bug_fix'] = True  # set to False when using the old ckpt
+        matcher = LoFTR(config=_default_cfg)
+        matcher.load_state_dict(torch.load("PAD_utils/model/indoor_ds_new.ckpt")['state_dict'])
+        _loftr_matcher = matcher.eval().cuda()
+    return _loftr_matcher
+
+
 def pose_retrieval_loftr(imgs,obs_img,poses):
-    # The default config uses dual-softmax.
-    # The outdoor and indoor models share the same config.
-    # You can change the default values like thr and coarse_match_type.
-    _default_cfg = deepcopy(default_cfg)
-    _default_cfg['coarse']['temp_bug_fix'] = True  # set to False when using the old ckpt
-    matcher = LoFTR(config=_default_cfg)
-    matcher.load_state_dict(torch.load("PAD_utils/model/indoor_ds_new.ckpt")['state_dict'])
-    matcher = matcher.eval().cuda()
+    matcher = get_loftr_matcher()
     if obs_img.shape[-1] == 3:
         query_img = cv2.cvtColor(obs_img, cv2.COLOR_RGB2GRAY)
     img0 = torch.from_numpy(query_img)[None][None].cuda() / 255.
