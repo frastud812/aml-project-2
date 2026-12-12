@@ -40,6 +40,7 @@
 # FILE PRODOTTI, per ogni vista (es. train_007)
 #   train_007_ref.png   render alla posa stimata (il reference)
 #   train_007_gt.png    render alla posa vera
+#   train_007_panel.png pannello di controllo: foto, i due render e la differenza, con errori e PSNR (save_panel)
 #   train_007.json      pose, errori, PSNR e tempo; scritto per ultimo, segnala che la vista e' completa
 #
 # heldout_poses.csv, con una riga per vista e queste colonne:
@@ -261,6 +262,58 @@ def write_csv(out_dir, names):
 
 
 # =================================================================================================================
+# PANNELLO DI CONTROLLO
+#
+# Un'immagine per vista che riassume tutto: in alto la foto, il render alla posa vera, il reference e la differenza
+# tra foto e reference; sotto gli errori di posa e i PSNR dei tre confronti.
+# Il pannello serve solo a guardare i risultati: i dati restano nei due PNG e nel .json.
+# =================================================================================================================
+
+FAILED_ROT_DEG = 10   # sopra questo errore di orientamento (gradi) la stima della posa e' considerata fallita
+
+
+def save_panel(photo, render_gt, ref, result, path, k=None):
+    # photo, render_gt, ref: array H x W x 3 con valori in [0, 1]. result: il dizionario salvato nel .json della
+    # vista. Non richiede la GPU: si puo' usare anche su risultati gia' salvati (vedi il notebook).
+    from matplotlib.figure import Figure   # Figure e non pyplot: non cambia il backend di matplotlib del notebook
+
+    photo, render_gt, ref = (np.asarray(im, dtype=np.float32)[..., :3] for im in (photo, render_gt, ref))
+    failed = result["rot_deg"] > FAILED_ROT_DEG
+    images = [photo, render_gt, ref, np.abs(photo - ref).sum(axis=-1)]
+    titles = ["foto (Blender, posa vera)", "render alla posa vera (splat)", "reference (splat, posa stimata)",
+              "|foto - reference|"]
+
+    fig = Figure(figsize=(16, 5.8))
+    axs = fig.subplots(1, 4)
+    for ax, im, title in zip(axs, images, titles):
+        if im.ndim == 2:
+            ax.imshow(im, cmap="inferno", vmin=0, vmax=1.5)   # somma dei 3 canali: 0 = identiche
+        else:
+            ax.imshow(im)
+        ax.set_title(title, fontsize=12)
+        ax.axis("off")
+
+    steps = f"{k} passi" if k is not None else "raffinamento"
+    header = f"{result['view']}  -  " + (f"POSA FALLITA (orientamento sbagliato di oltre {FAILED_ROT_DEG} gradi)"
+                                         if failed else "posa riuscita")
+    lines = [
+        f"Posa grossolana (LoFTR -> {result['coarse_view']}):  orientamento sbagliato di {result['coarse_rot_deg']:.2f} gradi, "
+        f"camera spostata di {result['coarse_center_dist']:.3f}",
+        f"Posa stimata ({steps}):  orientamento sbagliato di {result['rot_deg']:.2f} gradi, "
+        f"camera spostata di {result['center_dist']:.3f}",
+        f"PSNR sull'oggetto:  ricostruzione (foto - render alla posa vera) {result['psnr_obj_photo_gt']:.1f} dB  |  "
+        f"posa (render alla posa vera - reference) {result['psnr_obj_gt_ref']:.1f} dB  |  "
+        f"totale (foto - reference) {result['psnr_obj_photo_ref']:.1f} dB",
+        f"PSNR sull'immagine intera:  ricostruzione {result['psnr_photo_gt']:.1f} dB  |  "
+        f"posa {result['psnr_gt_ref']:.1f} dB  |  totale {result['psnr_photo_ref']:.1f} dB",
+    ]
+    fig.text(0.01, 0.2, header, fontsize=14, fontweight="bold", color="crimson" if failed else "black")
+    fig.text(0.01, 0.02, "\n".join(lines), fontsize=11, family="monospace", linespacing=1.6)
+    fig.subplots_adjust(left=0.01, right=0.99, top=0.93, bottom=0.27, wspace=0.03)
+    fig.savefig(path, dpi=80)
+
+
+# =================================================================================================================
 # PROGRAMMA PRINCIPALE
 # =================================================================================================================
 
@@ -432,6 +485,8 @@ def main():
         # ---------------------------------------------------------------------------------------------------------
         Image.fromarray(rendering_to_uint8(ref).permute(1, 2, 0).numpy()).save(os.path.join(args.out, name + "_ref.png"))
         Image.fromarray(rendering_to_uint8(render_gt).permute(1, 2, 0).numpy()).save(os.path.join(args.out, name + "_gt.png"))
+        save_panel(P.transpose(1, 2, 0), G.transpose(1, 2, 0), F.transpose(1, 2, 0), result,
+                   os.path.join(args.out, name + "_panel.png"), k=args.k)
         with open(out_json, "w") as f:
             json.dump(result, f, indent=2)
         warn = "  ATTENZIONE: controllo delle conversioni fallito" if check > 0.05 else ""
