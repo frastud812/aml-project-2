@@ -1,20 +1,65 @@
 # Parte 2, passo 1: stima della posa sulle viste di training escluse dallo splat.
 #
-# Per ogni vista esclusa (split.json, passo 0) si fa quello che SplatPose fa su un'immagine di test: posa grossolana
-# con LoFTR tra le viste di training dello splat, poi raffinamento con k passi di discesa del gradiente. Il codice
-# e' quello di pose_estimation.py. A differenza del test, la posa vera e' nota, quindi si possono misurare:
-#   - l'errore della posa grossolana e di quella raffinata (rotazione in gradi, distanza tra i centri delle camere);
-#   - il PSNR tra foto, render alla posa vera e render alla posa stimata, che separa l'errore di ricostruzione
-#     dello splat (foto <-> render alla posa vera) da quello di posa (render alla posa vera <-> render alla stimata).
+# PERCHE'
+# Lo splat del passo 0 e' addestrato su 168 delle 210 viste di training. Le 42 viste escluse sono foto sane che lo
+# splat non ha mai visto, come le immagini di test, ma di cui conosciamo la posa vera (la posizione e l'orientamento
+# della camera di Blender che le ha renderizzate). Su ognuna facciamo quello che SplatPose fa su un'immagine di
+# test, e confrontiamo il risultato con la posa vera.
 #
-# Uso (dalla cartella del repo):
-#   python splat_editing/heldout_poses.py -c 07Owl -splat_dir <cartella dello splat> -out <cartella di uscita>
+# COSA FA, PER OGNI VISTA ESCLUSA
+#   1. Posa grossolana: LoFTR sceglie, tra le 168 viste di training dello splat, quella piu' simile alla foto.
+#      La sua posa e' il punto di partenza.
+#   2. Raffinamento: k passi di discesa del gradiente che correggono la posa finche' il render somiglia alla foto.
+#      Il risultato e' la posa stimata; il render a questa posa e' il "reference" che SplatPose userebbe al test.
+#   3. Render alla posa vera: il render dello splat (addestrato sulle 168 viste) con la camera virtuale messa
+#      esattamente dove stava la camera di Blender che ha fatto la foto, cioe' alla posa vera scritta in
+#      transforms_train.json (e copiata in split.json). Inquadra la stessa scena della foto dallo stesso punto di
+#      vista, ma e' disegnato dallo splat invece che da Blender. Il nome del file e' train_XXX_gt.png: "gt"
+#      (ground truth) si riferisce alla posa, non all'immagine.
+#      Abbiamo quindi tre immagini, che differiscono per il modello dell'oggetto e per la camera:
+#        foto                    mesh originale (Blender)   posa vera
+#        render alla posa vera   splat                      posa vera
+#        reference               splat                      posa stimata
+#      Confrontandole a coppie cambia una sola cosa alla volta, e questo separa i due errori che finiscono nel
+#      reference:
+#        - confronto foto - render alla posa vera: stessa camera, cambia solo il modello. Le differenze vengono
+#          dallo splat, che non e' perfetto --> errore di RICOSTRUZIONE.
+#        - confronto render alla posa vera - reference: stesso splat, cambia solo la camera. Le differenze vengono
+#          dalla posa sbagliata --> errore di POSA.
+#        - confronto foto - reference: cambiano entrambe le cose. E' il rumore TOTALE, quello che SplatPose vede
+#          davvero al test e che vedra' il detector della parte 3.
+#      Al test il render alla posa vera non si puo' fare, perche' la posa vera e' proprio quello che SplatPose
+#      cerca di stimare. Le viste escluse sono come immagini di test (lo splat non le ha mai viste), ma in piu' ne
+#      conosciamo la posa vera: per questo permettono di separare i due errori.
+#   4. Errori di posa (grossolana e stimata rispetto alla vera) e PSNR dei tre confronti.
+# I passi 1 e 2 usano lo stesso codice di pose_estimation.py (main_pose_estimation).
 #
-# Nella cartella di uscita, per ogni vista (es. train_007):
-#   train_007_ref.png   render alla posa stimata: il reference che SplatPose userebbe al test
+# USO (dalla cartella del repo)
+#   python splat_editing/heldout_poses.py -c <nome_classe> -splat_dir <cartella dello splat> -out <cartella di uscita>
+#
+# FILE PRODOTTI, per ogni vista (es. train_007)
+#   train_007_ref.png   render alla posa stimata (il reference)
 #   train_007_gt.png    render alla posa vera
-#   train_007.json      pose, errori, PSNR e tempo
-# e alla fine heldout_poses.csv con una riga per vista.
+#   train_007.json      pose, errori, PSNR e tempo; scritto per ultimo, segnala che la vista e' completa
+#
+# heldout_poses.csv, con una riga per vista e queste colonne:
+#
+#   view                 nome della vista esclusa (train_XXX)
+#   index                posizione della vista in transforms_train.json
+#   coarse_view          vista di training scelta da LoFTR come posa di partenza
+#   coarse_rot_deg       errore di orientamento della posa grossolana, in gradi
+#   coarse_center_dist   distanza tra la camera della posa grossolana e quella vera, in unita' della scena
+#   rot_deg              errore di orientamento della posa stimata (dopo il raffinamento), in gradi
+#   center_dist          distanza tra la camera della posa stimata e quella vera, in unita' della scena
+#   psnr_photo_gt        PSNR del confronto foto - render alla posa vera (errore di ricostruzione), immagine intera
+#   psnr_gt_ref          PSNR del confronto render alla posa vera - reference (errore di posa), immagine intera
+#   psnr_photo_ref       PSNR del confronto foto - reference (rumore totale), immagine intera
+#   psnr_obj_*           gli stessi tre PSNR calcolati solo sui pixel dell'oggetto (sfondo bianco escluso)
+#   paper_*              errori calcolati come in evaluate_pose_estimation, per il confronto con la Tabella 4
+#                        del paper (vedi paper_errors)
+#   rt_rigidity_dev      quanto la correzione stimata dal raffinamento si discosta da una rotazione pura
+#   check_max_diff       controllo delle conversioni tra convenzioni (deve essere vicino a 0)
+#   time_ms              tempo del raffinamento, in millisecondi (LoFTR escluso)
 import os
 import sys
 import csv
@@ -24,61 +69,121 @@ import argparse
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, ROOT)
+sys.path.insert(0, ROOT)   # per importare i moduli del repo anche lanciando lo script da questa cartella
 
 
-# ---------------------------------------------------------------------------------------------------------------
-# Convenzioni delle pose
-#   - Blender (transforms.json): matrice camera -> mondo (c2w), con gli assi y e z della camera opposti a quelli
-#     del 3DGS.
-#   - 3DGS: matrice mondo -> camera (w2c). La Camera del renderer riceve R = w2c[:3, :3].T e T = w2c[:3, 3].
-#   - Raffinamento di SplatPose: la camera resta ferma alla posa grossolana e si spostano le gaussiane,
-#     x' = R_t^T x + T_t (DiffGaussianModel: xyz @ R + T). La camera equivalente e' quindi w2c_init @ [R_t^T | T_t].
-# ---------------------------------------------------------------------------------------------------------------
+# =================================================================================================================
+# POSE DELLA CAMERA
+#
+# La posa di una camera dice dove si trova e dove guarda. Si scrive come una matrice 4x4 [R | t] che trasforma
+# punti 3D da un sistema di riferimento all'altro: la parte 3x3 R e' una rotazione (l'orientamento), la colonna t
+# una traslazione. Nel codice compaiono due versioni, una l'inversa dell'altra:
+#   c2w (camera -> mondo): porta i punti dal sistema della camera a quello della scena. Le sue colonne dicono come
+#       sono orientati gli assi della camera nella scena, e t e' la posizione della camera.
+#   w2c (mondo -> camera): l'inversa. Porta i punti della scena nel sistema della camera; e' quella che serve per
+#       disegnare l'immagine.
+#
+# Le convenzioni in gioco sono tre:
+#   - Blender (transforms.json di MAD-Sim): c2w, con la camera che guarda lungo -z e la y verso l'alto.
+#   - 3DGS: w2c, con la camera che guarda lungo +z e la y verso il basso. Per passare da
+#     Blender al 3DGS si invertono gli assi y e z della camera e si inverte la matrice (blender_to_w2c). La classe
+#     Camera del renderer riceve R = w2c[:3, :3].T e T = w2c[:3, 3].
+#   - Raffinamento di SplatPose: la camera resta FERMA alla posa grossolana e si muovono le gaussiane, con una
+#     trasformazione (R_t, T_t) che e' l'unica cosa ottimizzata: x' = R_t^T x + T_t (in DiffGaussianModel,
+#     xyz @ R + T). Vedere la scena spostata da una camera ferma equivale a vedere la scena ferma da una camera
+#     spostata: la posa stimata e' quindi w2c_grossolana @ [R_t^T | T_t] (refined_w2c).
+# =================================================================================================================
 
 def blender_to_w2c(c2w_blender):
-    # stesse operazioni di readCamerasFromTransforms (dataset_readers.py) e di pose_estimation.py
+    # Da posa di Blender (c2w) a posa del 3DGS (w2c): stesse operazioni di readCamerasFromTransforms
+    # (gaussian_splatting/scene/dataset_readers.py) e di pose_estimation.py.
     c2w = np.array(c2w_blender, dtype=np.float64)
-    c2w[:3, 1:3] *= -1
-    return np.linalg.inv(c2w)
+    c2w[:3, 1:3] *= -1          # assi y e z della camera invertiti: da convenzione Blender a convenzione 3DGS
+    return np.linalg.inv(c2w)   # da camera -> mondo a mondo -> camera
 
 
 def refined_w2c(w2c_init, R_t, T_t):
-    # camera equivalente alla camera iniziale con le gaussiane spostate da (R_t, T_t)
+    # Posa stimata: la camera della posa grossolana, che durante il raffinamento resta ferma, composta con lo
+    # spostamento (R_t, T_t) applicato alle gaussiane. Un punto x della scena ferma finisce prima in
+    # x' = R_t^T x + T_t e poi nel sistema della camera grossolana.
     move = np.eye(4)
     move[:3, :3] = np.asarray(R_t, dtype=np.float64).T
     move[:3, 3] = np.asarray(T_t, dtype=np.float64)
     return w2c_init @ move
 
 
+# =================================================================================================================
+# ERRORI DI POSA
+#
+# Una posa ha due componenti, e per ognuna misuriamo l'errore rispetto alla posa vera:
+#   - orientamento: dove guarda la camera. L'errore e' l'angolo della rotazione che porta l'orientamento stimato su
+#     quello vero (rotation_error_deg), in gradi. 0 = orientamento identico; 180 = camera girata di mezzo giro.
+#   - posizione: dove si trova la camera. L'errore e' la distanza tra le due posizioni (center_distance), nelle
+#     unita' della scena. Per avere una scala: l'oggetto e' alto circa 1.6 unita' e le camere di MAD-Sim sono a
+#     circa 3.3-3.5 unita' dal centro dell'oggetto.
+#
+# Attenzione: la R_t stimata dal raffinamento non e' una rotazione esatta. camera_transf (utils_pose_est.py) la
+# costruisce con la formula di Rodrigues, R = I + sin(theta) K + (1 - cos(theta)) K^2 con K costruita dall'asse w,
+# ma w non e' normalizzato: R contiene anche una piccolissima deformazione (valori singolari ~0.9998 invece di 1).
+# Sulle immagini non si vede, ma l'angolo calcolato dalla traccia di R e' sensibilissimo a questa deformazione
+# (0.02% di deformazione -> oltre 1 grado di "errore" che non esiste). Per questo, prima di misurare un angolo, si
+# prende la rotazione esatta piu' vicina (nearest_rotation).
+# =================================================================================================================
+
+def nearest_rotation(M):
+    # Rotazione esatta piu' vicina a M: con la SVD M = U S V^T, si sostituiscono i valori singolari S con 1.
+    U, _, Vt = np.linalg.svd(M)
+    if np.linalg.det(U @ Vt) < 0:   # evita una riflessione (determinante -1), che non e' una rotazione
+        U[:, -1] *= -1
+    return U @ Vt
+
+
+def rigidity_deviation(M):
+    # Quanto M si discosta da una rotazione pura: massimo scarto dei valori singolari da 1 (0 = rotazione esatta).
+    return float(np.abs(np.linalg.svd(np.asarray(M, dtype=np.float64), compute_uv=False) - 1).max())
+
+
 def rotation_error_deg(w2c_a, w2c_b):
-    # angolo della rotazione che porta l'orientamento di una camera sull'altra
-    R = w2c_a[:3, :3] @ w2c_b[:3, :3].T
+    # Angolo tra gli orientamenti di due camere. R = R_a R_b^T e' la rotazione che porta b su a; per una rotazione
+    # di angolo theta vale trace(R) = 1 + 2 cos(theta), da cui theta.
+    R = nearest_rotation(w2c_a[:3, :3]) @ nearest_rotation(w2c_b[:3, :3]).T
     return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1.0, 1.0))))
 
 
 def camera_center(w2c):
-    return -w2c[:3, :3].T @ w2c[:3, 3]
+    # Posizione della camera nella scena: l'origine del sistema della camera riportata nel mondo, cioe' la
+    # traslazione di c2w = inversa di w2c. L'inversa completa vale anche se la parte 3x3 non e' una rotazione esatta.
+    return np.linalg.inv(w2c)[:3, 3]
 
 
 def center_distance(w2c_a, w2c_b):
-    # distanza tra le posizioni delle due camere, nelle unita' della scena
+    # Distanza tra le posizioni di due camere, nelle unita' della scena.
     return float(np.linalg.norm(camera_center(w2c_a) - camera_center(w2c_b)))
 
 
-def psnr(a, b, object_only=False):
-    # a, b: array float in [0, 1], 3 x H x W. Con object_only si escludono i pixel di sfondo (bianchi in entrambe)
-    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
-    if object_only:
-        mask = ((a < 0.99) | (b < 0.99)).any(axis=0)
-        a, b = a[:, mask], b[:, mask]
-    mse = float(np.mean((a - b) ** 2))
-    return float('inf') if mse == 0 else float(-10 * np.log10(mse))
+def pose_errors(result):
+    # Errori di orientamento e di posizione della posa grossolana e di quella stimata, ricalcolati dalle pose
+    # salvate nel .json della vista.
+    w2c_gt, w2c_est = np.array(result["w2c_gt"]), np.array(result["w2c_est"])
+    w2c_coarse = blender_to_w2c(result["c2w_coarse"])
+    return {"coarse_rot_deg": rotation_error_deg(w2c_coarse, w2c_gt),
+            "coarse_center_dist": center_distance(w2c_coarse, w2c_gt),
+            "rot_deg": rotation_error_deg(w2c_est, w2c_gt),
+            "center_dist": center_distance(w2c_est, w2c_gt),
+            "rt_rigidity_dev": rigidity_deviation(result["R"])}
 
 
 def paper_errors(c2w_gt, c2w_coarse, R_t, T_t):
-    """Errori calcolati come in evaluate_pose_estimation (pose_estimation.py).
-    Sono messi a confronto con i valori riportati dal paper nella Tabella 4."""
+    """Errori calcolati come in evaluate_pose_estimation (pose_estimation.py), il codice degli autori per la
+    Tabella 4 del paper. Servono solo al confronto con i valori pubblicati.
+
+    Le rotazioni sono confrontate come quaternioni q (4 numeri che descrivono una rotazione):
+      paper_*_rot, paper_rot_phi2   arccos(|q_vero . q_stimato|) = META' dell'angolo di rotazione, in radianti
+                                    (pi/2 = 1.5708 corrisponde a 180 gradi);
+      paper_rot_phi1                min(|q_vero - q_stimato|, |q_vero + q_stimato|), circa meta' dell'angolo per
+                                    errori piccoli;
+      paper_*_trans                 distanza tra le traslazioni, nelle unita' della scena.
+    La posa stimata e' costruita come nel loro codice, applicando (R_t, T_t) alla posa grossolana di Blender."""
     import torch
     from utils_pose_est import matrix_to_quaternion
     gt = torch.tensor(c2w_gt, dtype=torch.float32)
@@ -100,8 +205,32 @@ def paper_errors(c2w_gt, c2w_coarse, R_t, T_t):
     }
 
 
+# =================================================================================================================
+# PSNR
+#
+# Il PSNR misura quanto due immagini sono simili: PSNR = -10 log10(MSE), con i pixel in [0, 1]. Piu' e' alto, piu'
+# le immagini sono simili; +10 dB = errore quadratico medio 10 volte piu' piccolo. Sull'immagine intera e'
+# gonfiato dallo sfondo bianco mentre con object_only si usano solo i pixel dove almeno una delle
+# due immagini non e' bianca, cioe' dove c'e' l'oggetto.
+# =================================================================================================================
+
+def psnr(a, b, object_only=False):
+    # a, b: array float in [0, 1], forma 3 x H x W
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    if object_only:
+        mask = ((a < 0.99) | (b < 0.99)).any(axis=0)
+        a, b = a[:, mask], b[:, mask]
+    mse = float(np.mean((a - b) ** 2))
+    return float('inf') if mse == 0 else float(-10 * np.log10(mse))
+
+
+# =================================================================================================================
+# FILE DI USCITA
+# =================================================================================================================
+
 def view_number(file_path):
-    # './train/train_007' (MAD-Sim_3dgs) oppure './train/good/7.png' (MAD-Sim) -> 7
+    # Numero della vista dal nome del file: './train/train_007' (MAD-Sim_3dgs) o './train/good/7.png' (MAD-Sim) -> 7.
+    # Le viste si abbinano per numero, cosi' foto e pose non dipendono dall'ordine in cui sono elencate.
     name = os.path.basename(file_path).split(".")[0]
     return int(name.split("_")[-1])
 
@@ -109,19 +238,31 @@ def view_number(file_path):
 CSV_FIELDS = ["view", "index", "coarse_view", "coarse_rot_deg", "coarse_center_dist", "rot_deg", "center_dist",
               "psnr_photo_gt", "psnr_photo_ref", "psnr_gt_ref", "psnr_obj_photo_gt", "psnr_obj_photo_ref",
               "psnr_obj_gt_ref", "paper_coarse_trans", "paper_coarse_rot", "paper_trans", "paper_rot_phi1",
-              "paper_rot_phi2", "check_max_diff", "time_ms"]
+              "paper_rot_phi2", "rt_rigidity_dev", "check_max_diff", "time_ms"]
 
 
 def write_csv(out_dir, names):
+    # Raccoglie i .json delle viste in heldout_poses.csv. Gli errori di posa vengono ricalcolati dalle pose salvate
+    # (e aggiornati nei .json): cosi' una correzione della misura vale anche per le viste elaborate in un run
+    # precedente, senza rifare la stima della posa.
     rows = []
     for name in names:
-        with open(os.path.join(out_dir, name + ".json")) as f:
-            rows.append(json.load(f))
+        path = os.path.join(out_dir, name + ".json")
+        with open(path) as f:
+            result = json.load(f)
+        result.update(pose_errors(result))
+        with open(path, "w") as f:
+            json.dump(result, f, indent=2)
+        rows.append(result)
     with open(os.path.join(out_dir, "heldout_poses.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
 
+
+# =================================================================================================================
+# PROGRAMMA PRINCIPALE
+# =================================================================================================================
 
 def main():
     parser = argparse.ArgumentParser(description="Stima della posa sulle viste di training escluse dallo splat")
@@ -133,6 +274,8 @@ def main():
     parser.add_argument("-data_dir", default="MAD-Sim/", help="cartella di MAD-Sim")
     args = parser.parse_args()
 
+    # Import qui e non in cima: richiedono la GPU e le estensioni CUDA, mentre le funzioni sopra (errori, PSNR,
+    # CSV) si possono usare anche senza, per esempio per ricalcolare il CSV.
     import torch
     from PIL import Image
     from gaussian_splatting.arguments import ModelParams, PipelineParams, get_combined_args
@@ -143,44 +286,50 @@ def main():
     from utils_pose_est import DefectDataset, pose_retrieval_loftr, camera_transf
     from pose_estimation import rendering_to_uint8
 
-    torch.manual_seed(0)
+    torch.manual_seed(0)   # camera_transf parte da valori casuali minuscoli: il seed rende il run ripetibile
     os.makedirs(args.out, exist_ok=True)
     splat_path = os.path.join(args.splat_dir, "point_cloud", f"iteration_{args.gauss_iters}", "point_cloud.ply")
     assert os.path.exists(splat_path), f"Splat non trovato: {splat_path}"
     with open(os.path.join(args.splat_dir, "split.json")) as f:
-        split = json.load(f)
+        split = json.load(f)   # quali viste sono nel training dello splat e quali escluse (con la posa vera)
 
-    # --- Immagini e pose di training di MAD-Sim, caricate come in main_pose_estimation ---
+    # --- Foto e pose di training di MAD-Sim, caricate come in main_pose_estimation ---
+    # Le foto si caricano come le immagini di test (800 x 800, valori in [0, 1]); le pose sono le c2w di Blender.
     trainset = DefectDataset(args.data_dir, args.c, "train", True, True)
-    image_index = {view_number(p): i for i, p in enumerate(trainset.images)}
-    poses = {view_number(fr["file_path"]): np.array(fr["transform_matrix"])
+    image_index = {view_number(p): i for i, p in enumerate(trainset.images)}            # numero vista -> foto
+    poses = {view_number(fr["file_path"]): np.array(fr["transform_matrix"])             # numero vista -> posa
              for fr in trainset.camera_transforms["frames"]}
-    fov = trainset.camera_angle
+    fov = trainset.camera_angle   # campo visivo orizzontale della camera, uguale per tutte le viste
 
-    # LoFTR cerca la posa grossolana solo tra le viste usate per addestrare lo splat
+    # La "galleria" di LoFTR: le 168 viste di training dello splat, rimpicciolite a 400 x 400 come nel test.
+    # Le viste escluse non ci sono: LoFTR non puo' trovare la vista stessa, come succede al test.
     train_views = [view_number(t["file_path"]) for t in split["train"]]
     gallery = torch.cat([trainset[image_index[v]][0][None] for v in train_views], dim=0)
     gallery = torch.movedim(torch.nn.functional.interpolate(gallery, (400, 400)), 1, 3).numpy()
     gallery_poses = np.stack([poses[v] for v in train_views])
     print(f"LoFTR usa {len(train_views)} viste di training; viste escluse da elaborare: {split['n_heldout']}")
 
-    # --- Impostazioni del renderer, lette da cfg_args dello splat ---
+    # --- Impostazioni del renderer, lette da cfg_args dello splat (come in main_pose_estimation) ---
     model_parser = argparse.ArgumentParser(description="Testing script parameters")
     model = ModelParams(model_parser, sentinel=True)
     pipeline = PipelineParams(model_parser)
     model_args = get_combined_args(model_parser, my_cmdline=["-w", "--eval", "-m", args.splat_dir])
     dataset = model.extract(model_args)
     pipeline = pipeline.extract(model_args)
-    background = torch.tensor([1, 1, 1], dtype=torch.float32, device="cuda")
+    background = torch.tensor([1, 1, 1], dtype=torch.float32, device="cuda")   # sfondo bianco, come MAD-Sim
 
-    splat = GaussianModel(dataset.sh_degree)   # splat fermo, per i render alle pose vere e stimate
+    # Splat "fermo", per i render a una posa data (vera o stimata). Il raffinamento usa invece DiffGaussianModel,
+    # che sposta le gaussiane.
+    splat = GaussianModel(dataset.sh_degree)
     splat.load_ply(splat_path)
 
     def camera(w2c, image):
+        # Camera del renderer per la posa w2c; image serve solo a dare le dimensioni dell'immagine
         return Camera(colmap_id=0, R=w2c[:3, :3].T, T=w2c[:3, 3], FoVx=fov, FoVy=fov, image=image,
                       gt_alpha_mask=None, image_name="view", uid=0)
 
     def render_at(w2c, image):
+        # Render dello splat fermo dalla posa w2c, con i valori limitati a [0, 1]
         with torch.no_grad():
             return render(camera(w2c, image), splat, pipeline, background)["render"].clamp(0, 1)
 
@@ -189,27 +338,36 @@ def main():
     names = []
     for entry in split["heldout"]:
         view = view_number(entry["file_path"])
-        name = os.path.basename(entry["file_path"])
+        name = os.path.basename(entry["file_path"])   # es. train_007
         names.append(name)
         out_json = os.path.join(args.out, name + ".json")
         if os.path.exists(out_json):
+            # Ripresa dopo un'interruzione: il .json si scrive per ultimo, quindi questa vista e' gia' completa
             print(f"{name}: gia' elaborata")
             continue
 
-        photo = trainset[image_index[view]][0]          # 3 x 800 x 800 in [0, 1], come le immagini di test
-        c2w_gt = np.array(entry["transform_matrix"])
+        photo = trainset[image_index[view]][0]   # la foto della vista esclusa: 3 x 800 x 800 in [0, 1]
+        c2w_gt = np.array(entry["transform_matrix"])   # la sua posa vera (Blender, c2w)
         assert np.allclose(c2w_gt, poses[view]), f"{name}: la posa di split.json non coincide con quella di MAD-Sim"
 
-        # 1. Posa grossolana: la vista di training piu' simile secondo LoFTR (codice di main_pose_estimation)
+        # ---------------------------------------------------------------------------------------------------------
+        # 1. Posa grossolana: LoFTR conta le corrispondenze tra la foto e ogni vista della galleria e restituisce
+        #    la posa della vista con piu' corrispondenze (codice di main_pose_estimation).
+        # ---------------------------------------------------------------------------------------------------------
         obs_img = torch.movedim(torch.nn.functional.interpolate(photo[None], (400, 400)).squeeze(), 0, 2)
         c2w_coarse = pose_retrieval_loftr(gallery * 255, obs_img.numpy() * 255, gallery_poses)
         coarse_view = train_views[int(np.where((gallery_poses == c2w_coarse).all(axis=(1, 2)))[0][0])]
         w2c_coarse = blender_to_w2c(c2w_coarse)
+        # R e T della Camera ferma durante il raffinamento
         init = np.eye(4)
-        init[:3, :3] = w2c_coarse[:3, :3].T      # R e T della Camera, salvati nello stesso formato di c2w_init
-        init[:3, 3] = w2c_coarse[:3, 3]          # in pose_cache_k*/ (pose_estimation.py)
+        init[:3, :3] = w2c_coarse[:3, :3].T
+        init[:3, 3] = w2c_coarse[:3, 3]
 
-        # 2. Raffinamento: stesso ciclo di main_pose_estimation
+        # ---------------------------------------------------------------------------------------------------------
+        # 2. Raffinamento (stesso ciclo di main_pose_estimation): la camera resta alla posa grossolana e
+        #    camera_transf impara lo spostamento (R_t, T_t) delle gaussiane che rende il render piu' simile alla
+        #    foto. Loss = 0.8 L1 + 0.2 (1 - SSIM); learning rate che decresce a ogni passo.
+        # ---------------------------------------------------------------------------------------------------------
         start.record()
         c2w_init = torch.from_numpy(init).type(torch.float).to("cuda")
         cam_transf = camera_transf().to("cuda")
@@ -232,38 +390,46 @@ def main():
         end.record()
         torch.cuda.synchronize()
 
-        # 3. Posa stimata come camera, render alla posa vera e alla posa stimata
+        # ---------------------------------------------------------------------------------------------------------
+        # 3. Posa stimata e render. (R_t, T_t) e' lo spostamento delle gaussiane usato per l'ultimo render del
+        #    ciclo, cioe' per il reference: la posa stimata e' la camera equivalente a quello spostamento.
+        # ---------------------------------------------------------------------------------------------------------
         R_t = gaussians.R.detach().cpu().numpy()
         T_t = gaussians.T.detach().cpu().numpy()
         w2c_est = refined_w2c(w2c_coarse, R_t, T_t)
         w2c_gt = blender_to_w2c(c2w_gt)
-        ref = rendering.detach().clamp(0, 1)                  # il reference, come in main_pose_estimation
-        render_est = render_at(w2c_est, photo)
-        render_gt = render_at(w2c_gt, photo)
-        # Controllo delle conversioni: il render dello splat fermo alla posa stimata deve coincidere con il
-        # reference ottenuto spostando le gaussiane. Se non coincide, la posa stimata e' calcolata male.
+        ref = rendering.detach().clamp(0, 1)     # il reference, come in main_pose_estimation
+        render_est = render_at(w2c_est, photo)   # splat fermo alla posa stimata
+        render_gt = render_at(w2c_gt, photo)     # splat fermo alla posa vera
+        # Controllo delle conversioni: lo splat fermo visto dalla posa stimata deve dare la stessa immagine del
+        # reference, ottenuto spostando le gaussiane. Se le immagini differiscono, la posa stimata e' sbagliata.
         check = float((render_est - ref).abs().max())
 
+        # ---------------------------------------------------------------------------------------------------------
+        # 4. Errori e PSNR. P = foto, G = render alla posa vera, F = reference.
+        # ---------------------------------------------------------------------------------------------------------
         P, G, F = photo.numpy(), render_gt.cpu().numpy(), ref.cpu().numpy()
         result = {
             "view": name, "index": entry["index"], "coarse_view": f"train_{coarse_view:03d}",
-            "coarse_rot_deg": rotation_error_deg(w2c_coarse, w2c_gt),
-            "coarse_center_dist": center_distance(w2c_coarse, w2c_gt),
-            "rot_deg": rotation_error_deg(w2c_est, w2c_gt),
-            "center_dist": center_distance(w2c_est, w2c_gt),
             "psnr_photo_gt": psnr(P, G), "psnr_photo_ref": psnr(P, F), "psnr_gt_ref": psnr(G, F),
             "psnr_obj_photo_gt": psnr(P, G, True), "psnr_obj_photo_ref": psnr(P, F, True),
             "psnr_obj_gt_ref": psnr(G, F, True),
             **paper_errors(c2w_gt, c2w_coarse, R_t, T_t),
             "check_max_diff": check,
             "time_ms": start.elapsed_time(end),
-            # pose: c2w di Blender (vera e grossolana), w2c del 3DGS (vera e stimata), e la trasformazione stimata
+            # Le pose, per ricalcolare gli errori o rifare i render senza ripetere la stima:
+            #   c2w_gt, c2w_coarse   posa vera e grossolana (Blender, c2w)
+            #   w2c_gt, w2c_est      posa vera e stimata (3DGS, w2c)
+            #   c2w_init, R, T       camera ferma del raffinamento e spostamento stimato (formato di pose_cache_k*/)
             "c2w_gt": c2w_gt.tolist(), "c2w_coarse": np.asarray(c2w_coarse).tolist(),
             "w2c_gt": w2c_gt.tolist(), "w2c_est": w2c_est.tolist(),
             "c2w_init": init.tolist(), "R": R_t.tolist(), "T": T_t.tolist(),
         }
+        result.update(pose_errors(result))   # errori di orientamento e di posizione
 
-        # 4. Salvataggio: prima le immagini, per ultimo il .json
+        # ---------------------------------------------------------------------------------------------------------
+        # 5. Salvataggio: prima le immagini, per ultimo il .json (segnala che la vista e' completa).
+        # ---------------------------------------------------------------------------------------------------------
         Image.fromarray(rendering_to_uint8(ref).permute(1, 2, 0).numpy()).save(os.path.join(args.out, name + "_ref.png"))
         Image.fromarray(rendering_to_uint8(render_gt).permute(1, 2, 0).numpy()).save(os.path.join(args.out, name + "_gt.png"))
         with open(out_json, "w") as f:
