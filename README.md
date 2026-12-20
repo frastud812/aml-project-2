@@ -27,16 +27,38 @@ La tabella finale dell'ablation è la media sulle quattro classi, quindi **tutti
 | Francesco Fontana | `07Owl` | `task1/07Owl` | `notebooks/task1_07Owl.ipynb` |
 | Marilena Delvecchio | `16Cat` | `task1/16Cat` | `notebooks/task1_16Cat.ipynb` |
 
-| Ablation | Default | Valori da provare | Nome della cartella in `runs/` |
+| Ablation | Default | Valori provati | Nome della cartella in `runs/` |
 | --- | --- | --- | --- |
-| Viste di training | 210 | _da concordare_ | `abl_v<N>_it30k_k175` |
-| Iterazioni di Gaussian Splatting | 30k | _da concordare_ | `abl_v210_it<N>k_k175` |
-| Passi di raffinamento della posa | 175 | _da concordare_ | `abl_v210_it30k_k<N>` |
+| Viste di training | 210 | 42, 84, 126 | `abl_v<N>_it30k_k175` |
+| Iterazioni di Gaussian Splatting | 30k | 3k, 7k, 15k | `abl_v210_it<N>k_k175` |
+| Passi di raffinamento della posa | 175 | 50, 100, 300 | `abl_v210_it30k_k<N>` |
 
-### Parte 2 e Parte 3
+Le ablation si lanciano da `notebooks/task1_<CLASSE>_ablation.ipynb`, copia di `notebooks/task1_ablation_template.ipynb`
+in cui si cambia la cella di configurazione. I risultati a 50 e 100 passi si ricavano dal run a 300, che salva le pose
+intermedie.
 
-_Suddivisione ancora da decidere._ Cartelle previste: `splat_editing/` (Parte 2, difetti sintetici) e `detector/`
-(Parte 3, detector single-stream e two-stream).
+### Parte 2 – Difetti sintetici
+
+L'obiettivo è costruire le coppie (immagine con difetto, reference) con cui addestrare il detector della Parte 3. Il
+difetto si crea modificando uno splat e si aggiunge a una foto sana che quello splat non ha mai visto: così le coppie
+contengono gli stessi errori di ricostruzione e di posa che si trovano al test.
+
+| Passo | Cosa si fa | Codice in `splat_editing/` | Notebook in `notebooks/` |
+| --- | --- | --- | --- |
+| 0 | Splat addestrato su 168 delle 210 viste di training (seed 0); le altre 42 restano escluse | `train_splat_subset.py` | `task2_splat_v168.ipynb` |
+| 1 | Stima della posa e reference delle 42 viste escluse | `heldout_poses.py` | `task2_heldout_poses.ipynb` |
+| 2 | Dimensione e visibilità delle gaussiane | `gaussian_stats.py` | `task2_gaussian_stats.ipynb` |
+| 3 | Difetti (stain, missing, burr) e maschere | _da scrivere_ | _da scrivere_ |
+| 4 | Coppie (immagine con difetto, reference) | _da scrivere_ | _da scrivere_ |
+
+- Come nella Parte 1, ognuno lavora sulla propria classe; il codice è comune a tutte.
+- Chi scrive il codice dei passi 3 e 4: _da decidere_.
+- Le immagini di test di MAD-Sim servono **solo alla valutazione finale**: non si usano per creare i difetti né per
+  sceglierne dimensioni, colori e posizioni.
+
+### Parte 3 – Detector
+
+_Suddivisione ancora da decidere._ Cartella prevista: `detector/` (detector single-stream e two-stream).
 
 ## Struttura del repository
 
@@ -44,7 +66,7 @@ _Suddivisione ancora da decidere._ Cartelle previste: `splat_editing/` (Parte 2,
 .                     codice originale di SplatPose (train_and_render.py, pose_estimation.py, gaussian_splatting/, ...)
 submodules/           rasterizer CUDA e simple-knn (submodule git)
 notebooks/            notebook Colab per lanciare gli esperimenti
-splat_editing/        Parte 2: operazioni stain / missing / burr e generazione del dataset sintetico
+splat_editing/        Parte 2: splat a 168 viste, pose delle viste escluse, difetti sintetici e dataset
 detector/             Parte 3: head single-stream e two-stream, training e valutazione
 extensions/           estensione scelta
 results/              SOLO le tabelle finali per il report (il metrics.csv "vivo" sta su Drive)
@@ -73,8 +95,8 @@ Principio: **ognuno scrive solo nella propria zona e legge da quelle degli altri
 | Cartella | Contenuto | Chi scrive | Chi legge |
 | --- | --- | --- | --- |
 | `data/` | `MAD-Sim.zip` e `MAD-Sim_3dgs.zip` (preparati con `prepare_lego_ad.py`), `model.zip` (retrieval per `PAD_utils`) | Una persona, una volta sola (sezione 5 del notebook di setup) | Tutti, a ogni sessione |
-| `runs/` | Output di SplatPose (Parte 1): splat `.ply`, pose stimate, reference, anomaly map, metriche per classe | Ognuno nelle cartelle della propria classe | Tutti (Parti 2 e 3: splat, pose e reference) |
-| `synthetic/` | Dataset sintetico (Parte 2): immagini con difetto, reference, maschere, pose, metadati | _da decidere_ | Parte 3 |
+| `runs/` | Output di SplatPose (Parte 1): splat `.ply`, pose stimate, reference, anomaly map, metriche per classe | Ognuno nelle cartelle della propria classe | Tutti (Parte 3: pose e reference) |
+| `synthetic/` | Parte 2: splat a 168 viste con pose e misure (`splat_v168/`); dataset sintetico: immagini con difetto, reference, maschere, pose, metadati | `splat_v168/`: ognuno nella cartella della propria classe. Dataset: _da decidere_ | Parti 2 e 3 |
 | `heads/` | Checkpoint del detector (Parte 3) con la configurazione usata | _da decidere_ | Tutti |
 | `results/` | `metrics.csv` (una riga per esperimento) e figure qualitative per il report | Tutti, solo aggiungendo righe | Tutti |
 | `env/` | Estensioni CUDA già compilate (cache) | Il notebook di setup, in automatico | Il notebook di setup |
@@ -90,14 +112,16 @@ Il nome dice con quali impostazioni è stato prodotto il contenuto:
 
 ```
 runs/repro_v210_it30k_k175/02Unicorn/        riproduzione con impostazioni di default
-runs/abl_v100_it30k_k175/02Unicorn/          ablation: 100 viste di training
+runs/abl_v126_it30k_k175/02Unicorn/          ablation: 126 viste di training
+synthetic/splat_v168/02Unicorn/              splat su 168 viste, con heldout_poses_k175/ e gaussian_stats/
 synthetic/v1_stain-missing-burr/02Unicorn/   prima versione del dataset sintetico
 heads/two-stream_syn-v1_effnet/              head two-stream addestrato su synthetic v1
 ```
 
 - In ogni cartella di esperimento c'è un `info.json` con autore, data, impostazioni e **hash del commit git** usato.
-- La cartella di riferimento della Parte 1 è `runs/repro_v210_it30k_k175/`: le Parti 2 e 3 lavorano su quella, quindi
-  una volta completata una classe nessuno la modifica più.
+- La cartella di riferimento della Parte 1 è `runs/repro_v210_it30k_k175/`: la Parte 3 usa le sue pose e i suoi
+  reference per le immagini di test, quindi una volta completata una classe nessuno la modifica più. Per creare i
+  difetti, la Parte 2 usa invece lo splat in `synthetic/splat_v168/`.
 - Le estensioni usano lo stesso schema con prefisso `ext_` (es. `runs/ext_dinov2_.../`).
 
 ### Regole pratiche con Colab
@@ -163,6 +187,24 @@ Regole:
    stessi file e i merge non hanno conflitti.
 4. **Quando una classe è completa** (riproduzione e ablation), si apre una PR da `task1/<CLASSE>` verso `task1/base`.
 5. **A fine Parte 1** si apre una PR da `task1/base` verso `main`.
+
+### Branch della Parte 2
+
+```
+main
+└── task2/base                    integrazione della Parte 2: codice comune + notebook di tutte le classi
+    ├── task2/splat-v168-shared   codice comune dei passi 0, 1 e 2
+    ├── task2/02Unicorn           notebook con i risultati della classe 02Unicorn
+    ├── task2/03Mallard           notebook con i risultati della classe 03Mallard
+    ├── task2/07Owl               notebook con i risultati della classe 07Owl
+    └── task2/16Cat               notebook con i risultati della classe 16Cat
+```
+
+Valgono le stesse regole della Parte 1: il codice comune si cambia solo su un branch condiviso, con PR verso
+`task2/base`; il branch di una classe contiene solo i suoi notebook e si unisce a `task2/base` quando la classe è
+completa. Fino al merge di `task2/base` in `main`, codice e notebook della Parte 2 si trovano solo nei branch `task2/`.
+
+### Notebook e interfacce condivise
 
 **Notebook:** è meglio committarli **con l'output delle celle**, così risultati, tabelle e figure si vedono
 direttamente su GitHub senza rieseguire nulla. Attenzione però: gli output cambiano a ogni esecuzione, quindi se due
