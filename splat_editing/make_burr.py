@@ -19,14 +19,18 @@
 # cosi' i lati in ombra sono piu' scuri di quelli in luce, come nel resto della foto.
 #
 # COME SI METTE LA SBAVATURA SULLA FOTO
-# Dalla stessa posa della foto si fanno due render dello splat con la sbavatura, su sfondo nero:
+# Dalla stessa posa della foto si fanno tre render:
+#        A = splat sano
+#        B = splat con la sbavatura
 #        M = sbavatura bianca, tutto il resto nero: quanta parte di ogni pixel viene dalla sbavatura (1 = tutto)
-#        C = sbavatura con i suoi colori, tutto il resto nero: il colore che la sbavatura porta in ogni pixel
-# e la sbavatura si appoggia sopra la foto:
-#        foto con la sbavatura = (1 - M) * foto + C
-# Per lo stain si usava foto + (B - A), che conserva la grana della foto sotto la macchia. Qui no: la sbavatura e'
-# materiale nuovo che copre quello che ha dietro, quindi la foto sotto deve sparire.
-# Le parti nascoste sono gia' considerate: dove la sbavatura sta dietro all'oggetto M vale 0 e la foto non cambia.
+# e la foto con la sbavatura e'
+#        B + (1 - M) * (foto - A)
+# cioe' il render con la sbavatura, piu' i dettagli della foto che lo splat non riproduce (foto - A). E' la formula
+# dello stain, foto + (B - A), con in piu' il fattore (1 - M): la sbavatura e' materiale nuovo che copre quello che ha
+# dietro, quindi dove c'e' lei i dettagli della foto devono sparire.
+# Dove la sbavatura non arriva, o sta nascosta dietro all'oggetto, A = B e M = 0: la foto non cambia.
+# Appoggiare la sola sbavatura sulla foto, con (1 - M) * foto + colore, non basta: i pixel sul bordo dell'oggetto
+# contengono gia' un po' di sfondo bianco, e se la sbavatura passa dietro a quel bordo resterebbe una linea chiara.
 #
 # MASCHERA
 # I pixel con M sopra 0.5, cioe' quelli in cui si vede la sbavatura.
@@ -144,9 +148,10 @@ def burr_colors(scene, visible, orientation, center, facing):
 #   n        quante sono le gaussiane dell'oggetto
 def add_to_photo(scene, w2c, photo, added, n):
     is_burr = (np.arange(len(added["xyz"])) >= n)[:, None] * np.ones((1, 3))
+    A = scene.render_at(scene.gaussians, w2c, scene.gaussians["color"], 1)
+    B = scene.render_at(added, w2c, added["color"], 1)
     M = scene.render_at(added, w2c, is_burr, 0)[..., :1]
-    C = scene.render_at(added, w2c, is_burr * added["color"], 0)
-    image = np.where(M > 1 / 255, np.clip((1 - M) * photo + C, 0, 1), photo)    # altrove resta esattamente la foto
+    image = np.where(M > 1 / 255, np.clip(B + (1 - M) * (photo - A), 0, 1), photo)    # altrove resta la foto
     return image, M[..., 0] > 0.5
 
 
