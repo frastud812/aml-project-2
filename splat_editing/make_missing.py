@@ -181,6 +181,67 @@ def fill_cut(scene, piece, plane, d, kept_visible, depth):
     return fill, filled
 
 
+# Toglie il pezzo dallo splat con il metodo "closed". La usano sia questo prototipo sia make_dataset.py.
+#   g              gaussiane dello splat, con anche n_views (passo 2)
+#   piece          griglia di vero/falso: i cubetti del pezzo da togliere
+#   plane, d       un punto del piano di taglio e la direzione che va dal piano verso il pezzo
+#   depth_inside   distanza di ogni cubetto dalla superficie dell'oggetto, in cubetti
+#   depth          spessore del materiale che chiude il taglio, in cubetti
+# Restituisce le tre tabelle che servono a remove_from_photo (before, removed, after), quante gaussiane sono state
+# divise e quante aggiunte.
+def cut_closed(scene, g, piece, plane, d, depth_inside, depth=5):
+    region = ndimage.binary_dilation(piece, iterations=3)
+    removed_open = in_piece(g["xyz"], scene, region, plane, d)
+    # Metodo "closed":
+    #   1. si trovano le gaussiane grandi vicine al taglio (near);
+    #   2. ognuna viene sostituita da tante gaussiane piccole che insieme le somigliano (split);
+    #   3. si trovano le gaussiane con il centro nel pezzo (in_piece); dopo la modifica al punto 2, le gaussiane
+    #   ora sono piccole, quindi il taglio appare netto.
+    #   4. si crea il materiale che chiude il buco, con i colori delle gaussiane visibili vicine (fill_cut);
+    #   5. si trovano le gaussiane interne appena sotto il taglio (hidden): prima erano coperte, ora si vedrebbero;
+    #   6. splat dopo il taglio (after) = gaussiane del punto 2, meno quelle dei punti 3 e 5, piu' quelle del punto 4.
+    # ---------------------------------------------------------------------------------------------------------
+
+    # 1. Gaussiane grandi da dividere: quelle che arrivano (3 deviazioni standard) fino alla zona del taglio, cioe' al
+    # pezzo o al materiale subito sotto.
+    largest = g["scales"].max(axis=1)
+    near = largest > 2 * scene.voxel
+    piece_xyz = scene.origin + (np.argwhere(piece) + 0.5) * scene.voxel
+    dist, _ = cKDTree(piece_xyz).query(g["xyz"][near])
+    near[near] = dist < 3 * largest[near] + depth * scene.voxel
+    # 2. Divisione in gaussiane piccole
+    before = split(g, near, 2 * scene.voxel)
+    # 3. Gaussiane del pezzo, da togliere
+    removed = in_piece(before["xyz"], scene, region, plane, d)
+    # 4. Materiale che chiude il buco. I colori si prendono dalle gaussiane rimaste che si vedono in almeno 10 viste
+    kept_visible = (scene.n_views >= 10) & ~removed_open
+    fill, filled = fill_cut(scene, piece, plane, d, kept_visible, depth)
+    # 5. Gaussiane interne, da togliere. Dentro l'oggetto ci sono gaussiane che nessuna foto ha mai mostrato:
+    # finche' erano coperte non creavano problemi, ma ora spunterebbero dalla faccia del taglio.
+    #    Una gaussiana si toglie se sta nella zona del taglio (a) e prima era nascosta (b oppure c):
+    #      a. il suo cubetto è riempito (filled, passo 4) oppure del pezzo (piece, scelto da choose_piece).
+    #         "filled" e "piece" sono etichette dei cubetti: un cubetto attraversato dal piano ne ha una sola,
+    #         decisa dal suo centro ("piece" se il centro è oltre il piano), anche se una sua porzione sta
+    #         dall'altra parte. Una gaussiana in un cubetto "piece", ma nella porzione da tenere, non viene tolta
+    #         al passo 3 (funzione in_piece, perché essa guarda alla posizione nel piano).
+    #         Se a questo punto si controllassero solo i cubetti "filled", nessun punto controllerebbe questo tipo di gaussiane,
+    #         per questo qui si usa filled | piece.
+    #      b. la gaussiana si vedeva in meno di 10 viste di training;
+    #      c. la gaussiana si trova a piu' di 2 cubetti dalla superficie dell'oggetto. Serve per le gaussiane divise al punto
+    #         2: una gaussiana grande può avere un centro anche molto interno all'oggetto e arrivare in superficie grazie alla propria
+    #         estensione; le guassiane più piccole create da essa, ereditano tutte il suo numero di viste (n_views), quindi risulterebbero
+    #         visibili anche quelle che si trovano in profondita', quando in realtà sarebbero coperte.
+    i = np.floor((before["xyz"] - scene.origin) / scene.voxel).astype(int)      # cubetto di ogni gaussiana
+    i = np.clip(i, 0, np.array(filled.shape) - 1)                               # mai fuori dalla griglia
+    near_cut = (filled | piece)[tuple(i.T)]                                     # a
+    rarely_seen = before["n_views"] < 10                                        # b
+    deep = depth_inside[tuple(i.T)] > 2                                         # c
+    hidden = near_cut & (rarely_seen | deep)
+    # 6. Splat dopo il taglio
+    after = {k: np.concatenate([before[k][~removed & ~hidden], fill[k]]) for k in before}
+    return before, removed, after, int(near.sum()), len(fill["xyz"])
+
+
 # Toglie il pezzo da una foto. Restituisce la foto senza il pezzo e la maschera del difetto.
 #   scene     serve per il renderer (render_at)
 #   w2c       posa vera della foto
@@ -245,7 +306,6 @@ def main():
     scene = load_scene(args)
     g = dict(scene.gaussians, n_views=scene.n_views)
     points, _ = surface_points(scene.solid, scene.origin, scene.voxel)
-    depth = 5                                                            # voxel di materiale sotto il taglio
     depth_inside = ndimage.distance_transform_edt(scene.solid)           # distanza dalla superficie, in voxel
 
     for attempt in range(1000):
@@ -271,51 +331,7 @@ def main():
 
         # ---------------------------------------------------------------------------------------------------------
         # Metodo "closed":
-        #   1. si trovano le gaussiane grandi vicine al taglio (near);
-        #   2. ognuna viene sostituita da tante gaussiane piccole che insieme le somigliano (split);
-        #   3. si trovano le gaussiane con il centro nel pezzo (in_piece); dopo la modifica al punto 2, le gaussiane
-        #   ora sono piccole, quindi il taglio appare netto.
-        #   4. si crea il materiale che chiude il buco, con i colori delle gaussiane visibili vicine (fill_cut);
-        #   5. si trovano le gaussiane interne appena sotto il taglio (hidden): prima erano coperte, ora si vedrebbero;
-        #   6. splat dopo il taglio (after) = gaussiane del punto 2, meno quelle dei punti 3 e 5, piu' quelle del punto 4.
-        # ---------------------------------------------------------------------------------------------------------
-
-        # 1. Gaussiane grandi da dividere: quelle che arrivano (3 deviazioni standard) fino alla zona del taglio, cioe' al
-        # pezzo o al materiale subito sotto.
-        largest = g["scales"].max(axis=1)
-        near = largest > 2 * scene.voxel
-        piece_xyz = scene.origin + (np.argwhere(piece) + 0.5) * scene.voxel
-        dist, _ = cKDTree(piece_xyz).query(g["xyz"][near])
-        near[near] = dist < 3 * largest[near] + depth * scene.voxel
-        # 2. Divisione in gaussiane piccole
-        before = split(g, near, 2 * scene.voxel)
-        # 3. Gaussiane del pezzo, da togliere
-        removed = in_piece(before["xyz"], scene, region, plane, d)
-        # 4. Materiale che chiude il buco. I colori si prendono dalle gaussiane rimaste che si vedono in almeno 10 viste
-        kept_visible = (scene.n_views >= 10) & ~removed_open
-        fill, filled = fill_cut(scene, piece, plane, d, kept_visible, depth)
-        # 5. Gaussiane interne, da togliere. Dentro l'oggetto ci sono gaussiane che nessuna foto ha mai mostrato:
-        # finche' erano coperte non creavano problemi, ma ora spunterebbero dalla faccia del taglio.
-        #    Una gaussiana si toglie se sta nella zona del taglio (a) e prima era nascosta (b oppure c):
-        #      a. il suo cubetto è riempito (filled, passo 4) oppure del pezzo (piece, scelto da choose_piece).
-        #         "filled" e "piece" sono etichette dei cubetti: un cubetto attraversato dal piano ne ha una sola,
-        #         decisa dal suo centro ("piece" se il centro è oltre il piano), anche se una sua porzione sta
-        #         dall'altra parte. Una gaussiana in un cubetto "piece", ma nella porzione da tenere, non viene tolta
-        #         al passo 3 (in_piece), che guarda il piano. Se a questo punto si controllassero solo i cubetti "filled",
-        #         nessun punto controllerebbe questo tipo di gaussiane, per questo qui si usa filled | piece.
-        #      b. la gaussiana si vedeva in meno di 10 viste di training;
-        #      c. la gaussiana si trova a piu' di 2 cubetti dalla superficie dell'oggetto. Serve per le gaussiane divise al punto
-        #         2: una gaussiana grande può avere un centro anche molto interno all'oggetto e arrivare in superficie grazie alla propria
-        #         estensione; le guassiane più piccole create da essa, ereditano tutte il suo numero di viste (n_views), quindi risulterebbero
-        #         visibili anche quelle che si trovano in profondita', quando in realtà sarebbero coperte.
-        i = np.floor((before["xyz"] - scene.origin) / scene.voxel).astype(int)      # cubetto di ogni gaussiana
-        i = np.clip(i, 0, np.array(filled.shape) - 1)                               # mai fuori dalla griglia
-        near_cut = (filled | piece)[tuple(i.T)]                                     # a
-        rarely_seen = before["n_views"] < 10                                        # b
-        deep = depth_inside[tuple(i.T)] > 2                                         # c
-        hidden = near_cut & (rarely_seen | deep)
-        # 6. Splat dopo il taglio
-        after = {k: np.concatenate([before[k][~removed & ~hidden], fill[k]]) for k in before}
+        before, removed, after, n_split, n_added = cut_closed(scene, g, piece, plane, d, depth_inside)
         methods = {"open": (g, removed_open, after_open), "closed": (before, removed, after)}
 
         # ---------------------------------------------------------------------------------------------------------
@@ -347,8 +363,8 @@ def main():
     extent = (np.ptp(np.argwhere(piece), axis=0) + 1) * scene.voxel
     print(f"Pezzo trovato al tentativo {attempt + 1}: {(extent / scene.size * 100).round(1).tolist()} % dell'oggetto "
           f"lungo x, y, z")
-    print(f"open: {removed_open.sum()} gaussiane tolte. closed: {near.sum()} gaussiane divise, {removed.sum()} tolte, "
-          f"{len(fill['xyz'])} aggiunte per chiudere il taglio")
+    print(f"open: {removed_open.sum()} gaussiane tolte. closed: {n_split} gaussiane divise, {removed.sum()} tolte, "
+          f"{n_added} aggiunte per chiudere il taglio")
 
     # -------------------------------------------------------------------------------------------------------------
     # 4. Salvataggio.
@@ -371,8 +387,8 @@ def main():
     with open(os.path.join(args.out, "missing.json"), "w") as f:
         json.dump({"classname": args.c, "defect": "missing", "seed": args.seed, "plane_point": plane.tolist(),
                    "plane_normal": d.tolist(), "extent": extent.tolist(), "object_size": scene.size,
-                   "views": list(results), "n_removed_open": int(removed_open.sum()), "n_split": int(near.sum()),
-                   "n_removed_closed": int(removed.sum()), "n_added": len(fill["xyz"]), "mask_px": mask_px}, f,
+                   "views": list(results), "n_removed_open": int(removed_open.sum()), "n_split": n_split,
+                   "n_removed_closed": int(removed.sum()), "n_added": n_added, "mask_px": mask_px}, f,
                   indent=2)
     print("Pixel della maschera:", json.dumps(mask_px))
     print("Risultati in", args.out)
