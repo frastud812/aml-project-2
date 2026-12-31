@@ -11,11 +11,12 @@
 #
 # COME NASCE UN DIFETTO
 #   1. Si propone un difetto a caso: dove sta, quanto e' grande, che forma ha e, per le macchie, di che colore e'.
-#   2. Si scorrono le foto in ordine casuale e si tengono le prime "views" che passano tre controlli:
+#   2. Si scorrono le foto in ordine casuale e si tengono le prime "views" che passano quattro controlli:
 #        - il difetto si vede: la maschera ha almeno MIN_MASK_PX pixel;
 #        - il difetto si nota: almeno MIN_CHANGED dei pixel della maschera cambia in modo visibile;
 #        - la maschera lo copre: a piu' di 2 pixel dal suo bordo la foto non cambia quasi (al massimo MAX_OUTSIDE).
-#          Scarta i difetti rimasti semitrasparenti, che si vedono anche dove la maschera non arriva.
+#          Scarta i difetti rimasti semitrasparenti, che si vedono anche dove la maschera non arriva;
+#        - non restano pezzetti sospesi: al massimo MAX_FLOATING pixel staccati dall'oggetto, oltre a quelli della foto.
 #   3. Se le foto adatte non bastano, si scarta il difetto e se ne propone un altro.
 # Le dimensioni sono estratte dagli intervalli di SIZES. Sono scelte nostre: non vengono dalle maschere di test, che non
 # si possono usare per costruire i dati di training.
@@ -66,6 +67,7 @@ SIZES = {
 MIN_MASK_PX = {"Stains": 150, "Missing": 300, "Burrs": 100}       # pixel minimi del difetto per usare una foto
 MIN_CHANGED = 0.5       # parte minima della maschera in cui la foto deve cambiare in modo visibile
 MAX_OUTSIDE = 0.1       # pixel cambiati lontano dalla maschera, come parte dei pixel della maschera
+MAX_FLOATING = 5        # pixel staccati dall'oggetto che il difetto puo' aggiungere alla foto
 VISIBLE = 10 / 255      # differenza da cui un pixel si considera cambiato
 MAX_ATTEMPTS = 3000     # proposte per ogni difetto, prima di arrendersi
 
@@ -173,6 +175,14 @@ def propose_burr(scene, rng, size):
 PROPOSE = {"Stains": propose_stain, "Missing": propose_missing, "Burrs": propose_burr}
 
 
+def floating(image):
+    # Pixel staccati dall'oggetto, su sfondo bianco. La sagoma di un oggetto intero e' una sola, da qualsiasi parte lo si
+    # guardi: cio' che sta fuori dalla parte piu' grande e' un resto lasciato dalla modifica.
+    labels, n = ndimage.label(image.min(axis=2) < 0.9, np.ones((3, 3)))
+    count = np.bincount(labels.ravel())[1:]
+    return int(count.sum() - count.max()) if n else 0
+
+
 def make_defect(scene, defect, number, seed, views):
     # Un difetto e le foto su cui si vede. Restituisce le immagini (foto -> immagine, maschera) e le informazioni.
     rng = np.random.default_rng([seed, list(PROPOSE).index(defect), number])
@@ -195,6 +205,8 @@ def make_defect(scene, defect, number, seed, views):
             if changed[mask].mean() < MIN_CHANGED:
                 continue
             if (changed & ~ndimage.binary_dilation(mask, iterations=2)).sum() > MAX_OUTSIDE * mask.sum():
+                continue
+            if floating(image) - floating(photo) > MAX_FLOATING:
                 continue
             images[str(name)] = image, mask
             measures[str(name)] = {"mask_px": int(mask.sum()),
@@ -229,7 +241,7 @@ def main():
     # -----------------------------------------------------------------------------------------------------------------
     settings = {"classname": args.c, "seed": args.seed, "per_type": args.per_type, "views": args.views,
                 "sizes": {k: {n: list(v) for n, v in s.items()} for k, s in SIZES.items()}, "min_mask_px": MIN_MASK_PX,
-                "min_changed": MIN_CHANGED, "max_outside": MAX_OUTSIDE}
+                "min_changed": MIN_CHANGED, "max_outside": MAX_OUTSIDE, "max_floating": MAX_FLOATING}
     os.makedirs(os.path.join(args.out, "defects"), exist_ok=True)
     settings_path = os.path.join(args.out, "settings.json")
     if os.path.exists(settings_path):

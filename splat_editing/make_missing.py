@@ -153,7 +153,12 @@ def fill_cut(scene, piece, plane, d, kept_visible, depth):
 
     # 1. Quali cubetti riempire: quelli pieni dell'oggetto rimasto, fino a depth cubetti dal pezzo. binary_dilation
     #    allarga il pezzo di un cubetto alla volta: cio' che tocca e' il materiale accanto al taglio.
-    kept = scene.solid & ~piece
+    #    Si tiene solo il corpo dell'oggetto: tra parti vicine (es. due zampe) la forma ricavata dalle sagome ha dei
+    #    cubetti staccati che nell'oggetto non esistono, e riempiendoli resterebbero dei puntini sospesi nel vuoto.
+    labels, _ = ndimage.label(scene.solid & ~piece)
+    count = np.bincount(labels.ravel())                                  # cubetti di ogni parte
+    count[0] = 0                                                         # la "parte" 0 e' il vuoto
+    kept = (count >= 0.01 * count.sum())[labels]
     contact = ndimage.binary_dilation(piece) & kept                      # a contatto con il pezzo: la faccia del taglio
     filled = ndimage.binary_dilation(piece, iterations=depth) & kept     # la faccia e il materiale sotto
 
